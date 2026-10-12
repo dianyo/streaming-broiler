@@ -1,0 +1,12 @@
+# Starting remote Linux reference stack, not yet CUDA-validated on your VM.
+# Choose a torch wheel index matching the VM driver using setup_remote.sh.
+torch==2.7.1
+torchvision==0.22.1
+numpy==2.2.6
+timm==1.0.20
+transformers==4.56.2
+opencv-python-headless==4.11.0.86
+Pillow==11.3.0
+matplotlib==3.10.6
+scipy==1.15.3
+

@@ -21,6 +21,4 @@ checkpoints/
 *.zip
 .env
 .env.*
-! .env.example
-uv.lock
-
+!.env.example

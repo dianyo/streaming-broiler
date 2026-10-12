@@ -1,0 +1,21 @@
+{
+  "kind": "train",
+  "models": {
+    "tcn": "configs/matched/tcn.json",
+    "transformer": "configs/matched/transformer.json",
+    "mamba2": "configs/matched/mamba2.json",
+    "gated_delta": "configs/matched/gated_delta.json"
+  },
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "sample_fps": 5,
+  "stream_lengths": [
+    100,
+    1000,
+    10000
+  ],
+  "benchmark": true
+}

@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from poultry.common import digest, load_config
-from poultry.data.store import load_sequence, save_manifest
+from poultry.data.store import load_sequence, save_manifest, preparation_hash, feature_content_hash
 from poultry.preprocessing.prepare import prepare
 
 
@@ -65,6 +65,8 @@ def synthetic_cache(output, seed=0):
         np.save(prepared / row["feature_file"], features)
         row["feature_sha256"] = digest(prepared / row["feature_file"])
     manifest["feature_contract"] = {
+        "preparation_hash": preparation_hash(manifest),
+        "feature_content_hash": feature_content_hash(manifest),
         "encoder": {"model": "SYNTHETIC_ONE_HOT_FIXTURE", "feature_dim": 8},
         "weights_sha256": "NO_PRETRAINED_WEIGHTS",
         "label_schema_sha256": digest(prepared / "label_schema.json"),

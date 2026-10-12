@@ -1,0 +1,15 @@
+# Separate CPU-only tracking environment; no detector model or CUDA workload.
+numpy==1.23.5
+scipy==1.10.1
+filterpy==1.4.5
+lap==0.5.12
+cython-bbox==0.1.5
+Cython==0.29.37
+opencv-python-headless==4.7.0.72
+loguru==0.7.3
+tqdm==4.67.1
+tabulate==0.9.0
+pycocotools==2.0.7
+matplotlib==3.7.5
+scikit-image==0.21.0
+Pillow==10.4.0

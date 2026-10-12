@@ -22,7 +22,9 @@ def load_sequence(root, row, features=False):
     with np.load(Path(root) / row["sequence_file"], allow_pickle=False) as file:
         arrays = {name: file[name] for name in file.files}
     if features:
-        arrays["features"] = np.load(Path(root) / row["feature_file"], mmap_mode="r", allow_pickle=False)
+        arrays["features"] = np.load(
+            Path(root) / row["feature_file"], mmap_mode="r", allow_pickle=False
+        )
     n = len(arrays["labels"])
     for name in ("frame_indices", "timestamps", "posture_labels", "crop_valid"):
         if len(arrays[name]) != n:
@@ -41,7 +43,38 @@ def verify_feature_contract(root, manifest):
         raise ValueError("Feature cache has no feature_contract; run extract first")
     if contract["label_schema_sha256"] != digest(Path(root) / "label_schema.json"):
         raise ValueError("Feature cache taxonomy fingerprint does not match label schema")
+    if contract.get("preparation_hash") != preparation_hash(manifest):
+        raise ValueError("Feature cache preparation/filtering fingerprint does not match manifest")
+    if contract.get("feature_content_hash") != feature_content_hash(manifest):
+        raise ValueError("Feature content manifest fingerprint does not match declared cache")
     return fingerprint(contract)
+
+
+def preparation_hash(manifest):
+    return fingerprint(
+        {
+            "dataset_version": manifest["dataset_version"],
+            "data_config": manifest["data_config"],
+            "split_definition": manifest["split_definition"],
+            "sequences": {
+                row["sequence_id"]: {
+                    key: row[key]
+                    for key in (
+                        "sequence_sha256",
+                        "split",
+                        "num_frames",
+                        "native_start_frame",
+                        "native_end_frame",
+                    )
+                }
+                for row in manifest["sequences"]
+            },
+        }
+    )
+
+
+def feature_content_hash(manifest):
+    return fingerprint({row["sequence_id"]: row["feature_sha256"] for row in manifest["sequences"]})
 
 
 def save_manifest(root, manifest):

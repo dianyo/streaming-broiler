@@ -1,0 +1,31 @@
+{
+  "kind": "evaluate",
+  "models": {
+    "tcn": "configs/models/tcn.json",
+    "transformer": "configs/models/transformer.json",
+    "mamba2": "configs/models/mamba2.json",
+    "gated_delta": "configs/models/gated_delta.json"
+  },
+  "checkpoint_template": "runs/main/{model}/seed{seed}/fit/best.pt",
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "sample_fps": 5,
+  "stream_lengths": [
+    1000
+  ],
+  "benchmark": false,
+  "protocols": [
+    {
+      "mode": "stream",
+      "name": "normal"
+    },
+    {
+      "mode": "stream",
+      "name": "oracle_reset_8s",
+      "oracle_occlusion_reset_seconds": 8
+    }
+  ]
+}

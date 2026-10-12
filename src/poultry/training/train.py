@@ -122,6 +122,8 @@ def train(root, output, config, device="cuda", resume=None):
         {
             **provenance(config),
             "dataset_manifest_sha256": digest(root / "manifest.json"),
+            "dataset_version": manifest["dataset_version"],
+            "data_config": manifest["data_config"],
             "feature_contract_hash": contract_hash,
             "split_hash": split_hash,
             "model": model.description(),
@@ -217,6 +219,7 @@ def train(root, output, config, device="cuda", resume=None):
             "feature_contract_hash": contract_hash,
             "split_hash": split_hash,
             "feature_contract": manifest["feature_contract"],
+            "dataset_version": manifest["dataset_version"],
             "training_frame_counts": counts.tolist(),
             "epoch": epoch,
             "best_score": best,

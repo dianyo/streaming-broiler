@@ -1,0 +1,51 @@
+{
+  "kind": "evaluate",
+  "models": {
+    "tcn": "configs/models/tcn.json",
+    "transformer": "configs/models/transformer.json",
+    "mamba2": "configs/models/mamba2.json",
+    "gated_delta": "configs/models/gated_delta.json"
+  },
+  "checkpoint_template": "runs/main/{model}/seed{seed}/fit/best.pt",
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "sample_fps": 5,
+  "stream_lengths": [
+    1000
+  ],
+  "benchmark": false,
+  "protocols": [
+    {
+      "mode": "stream",
+      "name": "normal"
+    },
+    {
+      "mode": "periodic_reset",
+      "steps": 1,
+      "name": "reset_every_frame"
+    },
+    {
+      "mode": "periodic_reset",
+      "seconds": 2,
+      "name": "reset_2s"
+    },
+    {
+      "mode": "periodic_reset",
+      "seconds": 8,
+      "name": "reset_8s"
+    },
+    {
+      "mode": "periodic_reset",
+      "seconds": 30,
+      "name": "reset_30s"
+    },
+    {
+      "mode": "random_reset",
+      "probability": 0.02,
+      "name": "random_reset"
+    }
+  ]
+}

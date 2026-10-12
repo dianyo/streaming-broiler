@@ -31,9 +31,14 @@ class StreamingPredictor:
             )
         self.window = self.protocol.get("seconds")
         if self.mode in {"periodic_reset", "replay_window", "cached_window"}:
-            if self.window is None or self.window <= 0:
+            if self.mode == "periodic_reset" and "steps" in self.protocol:
+                self.window = self.protocol["steps"]
+                if not isinstance(self.window, int) or self.window < 1:
+                    raise ValueError("Reset steps must be a positive integer")
+            elif self.window is None or self.window <= 0:
                 raise ValueError("This protocol needs positive seconds")
-            self.window = max(1, math.ceil(self.window * sample_fps))
+            else:
+                self.window = max(1, math.ceil(self.window * sample_fps))
         if self.mode == "cached_window":
             for block in model.blocks:
                 block.mixer.max_context = self.window

@@ -141,6 +141,15 @@ class ModelTests(unittest.TestCase):
         )
         torch.testing.assert_close(y.flatten(), torch.tensor([4.0, 2.0, 1.0]))
 
+    def test_every_frame_reset_is_fps_independent(self):
+        model = build_model(self.config("mamba2"), 6, 3).eval()
+        engine = StreamingPredictor(model, 25, {"mode": "periodic_reset", "steps": 1})
+        for i in range(4):
+            feature = torch.randn(6)
+            output = engine.update("bird", feature, i / 25)
+            expected, _ = model.step(feature[None])
+            torch.testing.assert_close(output["actions"], expected["actions"][0])
+
 
 class MetricTests(unittest.TestCase):
     def test_known_scores_and_one_to_one_matching(self):
@@ -173,6 +182,21 @@ class MetricTests(unittest.TestCase):
 
 
 class DataTests(unittest.TestCase):
+    def test_compound_visibility_and_missing_box_policy(self):
+        from poultry.data.labels import LabelPolicy, out_of_sight_ids
+        from poultry.preprocessing.prepare import read_annotations
+
+        config = read_json("configs/labels.json")
+        policy = LabelPolicy(config)
+        self.assertEqual(policy.action("Out_Of_Sight; Eat"), "Eat,Out_of_sight")
+        self.assertEqual(out_of_sight_ids({"out_of_sight_ids": [1, 3]}), [1, 3])
+        with tempfile.TemporaryDirectory() as temporary:
+            raw = self.fixture(temporary)
+            path = next((raw / "annotations").glob("*.csv"))
+            text = path.read_text().replace("0.1,0.1,0.5,0.5", ",0.1,0.5,0.5", 1)
+            path.write_text(text)
+            self.assertTrue(np.isnan(read_annotations(path, policy)[1][0][3][0]))
+
     def fixture(self, directory):
         raw = Path(directory) / "raw"
         (raw / "annotations").mkdir(parents=True)

@@ -1,0 +1,8 @@
+# Optional scans; install after torch and run check-kernels before experimentation.
+mamba-ssm==2.2.6.post3
+# FLA is installed from a caller-specified commit, see install_kernels.sh.
+einops>=0.8,<1
+packaging>=24,<27
+ninja>=1.11,<2
+setuptools>=68
+

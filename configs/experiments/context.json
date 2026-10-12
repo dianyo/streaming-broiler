@@ -1,0 +1,47 @@
+{
+  "kind": "evaluate",
+  "models": {
+    "tcn": "configs/models/tcn.json",
+    "transformer": "configs/models/transformer.json",
+    "mamba2": "configs/models/mamba2.json",
+    "gated_delta": "configs/models/gated_delta.json"
+  },
+  "checkpoint_template": "runs/main/{model}/seed{seed}/fit/best.pt",
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "sample_fps": 5,
+  "stream_lengths": [
+    1000
+  ],
+  "benchmark": true,
+  "protocols": [
+    {
+      "mode": "stream",
+      "name": "full_history",
+      "transformer_full_history": true
+    },
+    {
+      "mode": "replay_window",
+      "seconds": 2,
+      "name": "exact_2s"
+    },
+    {
+      "mode": "replay_window",
+      "seconds": 8,
+      "name": "exact_8s"
+    },
+    {
+      "mode": "replay_window",
+      "seconds": 30,
+      "name": "exact_30s"
+    },
+    {
+      "mode": "replay_window",
+      "seconds": 60,
+      "name": "exact_60s"
+    }
+  ]
+}

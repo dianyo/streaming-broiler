@@ -1,0 +1,14 @@
+.git
+.venv*
+__pycache__
+data
+artifacts
+runs
+third_party
+checkpoints
+.env*
+*.pt
+*.pth
+*.mp4
+*.zip
+

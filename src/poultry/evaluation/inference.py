@@ -7,6 +7,7 @@ import torch
 
 from poultry.common import fingerprint, provenance, read_json, write_json
 from poultry.data.store import load_manifest, load_sequence, verify_feature_contract
+from poultry.data.labels import out_of_sight_ids
 from poultry.deployment.streaming import StreamingPredictor
 from poultry.evaluation.metrics import TASMetrics
 from poultry.models.temporal import build_model
@@ -15,6 +16,8 @@ from poultry.models.temporal import build_model
 def load_checkpoint(path, device="cpu", backend=None):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model_config = dict(checkpoint["model_config"])
+    if backend is None and model_config["family"] in {"mamba2", "gated_delta"}:
+        backend = "reference"
     if backend is not None:
         model_config["backend"] = backend
     schema = checkpoint["label_schema"]
@@ -46,12 +49,17 @@ def predict_sequence(
     if model.posture_head is not None:
         output["postures"] = []
     occlusion_start = None
+    occlusion_ids = (
+        set(out_of_sight_id or [])
+        if isinstance(out_of_sight_id, (list, tuple))
+        else ({out_of_sight_id} if out_of_sight_id is not None else set())
+    )
     for i, timestamp in enumerate(arrays["timestamps"]):
         reset = False
         if oracle_occlusion_reset_seconds is not None:
-            if out_of_sight_id is None:
+            if not occlusion_ids:
                 raise ValueError("Occlusion-reset ablation requires an Out_of_sight class")
-            if arrays["labels"][i] == out_of_sight_id:
+            if arrays["labels"][i] in occlusion_ids:
                 if occlusion_start is None:
                     occlusion_start = timestamp
             elif occlusion_start is not None:
@@ -112,7 +120,7 @@ def evaluate_model(
             protocol,
             row["sequence_id"],
             oracle_occlusion_reset_seconds,
-            schema["out_of_sight_id"],
+            out_of_sight_ids(schema),
         )
         predicted = probabilities["actions"].argmax(-1)
         metrics.update(predicted, arrays["labels"], row["sequence_id"])
@@ -142,6 +150,7 @@ def evaluate_model(
         "metrics": metrics.compute(),
         "posture_metrics": posture_metrics.compute() if posture_metrics else None,
         "split": split,
+        "dataset_version": manifest["dataset_version"],
         "protocol": protocol or {"mode": "stream"},
         "sample_fps": manifest["sample_fps"],
         "feature_contract_hash": contract_hash,

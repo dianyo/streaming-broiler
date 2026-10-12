@@ -1,0 +1,39 @@
+{
+  "kind": "evaluate",
+  "models": {
+    "transformer": "configs/models/transformer.json"
+  },
+  "checkpoint_template": "runs/main/{model}/seed{seed}/fit/best.pt",
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "sample_fps": 5,
+  "stream_lengths": [
+    1000
+  ],
+  "benchmark": true,
+  "protocols": [
+    {
+      "mode": "cached_window",
+      "seconds": 2,
+      "name": "cache_2s"
+    },
+    {
+      "mode": "cached_window",
+      "seconds": 8,
+      "name": "cache_8s"
+    },
+    {
+      "mode": "cached_window",
+      "seconds": 30,
+      "name": "cache_30s"
+    },
+    {
+      "mode": "cached_window",
+      "seconds": 60,
+      "name": "cache_60s"
+    }
+  ]
+}

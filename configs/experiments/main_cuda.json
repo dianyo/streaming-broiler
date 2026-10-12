@@ -1,0 +1,25 @@
+{
+  "kind": "train",
+  "models": {
+    "frame": "configs/models/frame.json",
+    "tcn": "configs/models/tcn.json",
+    "transformer": "configs/models/transformer.json",
+    "mamba2": "configs/models/mamba2_cuda.json",
+    "gated_delta": "configs/models/gated_delta_cuda.json"
+  },
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "sample_fps": 5,
+  "stream_lengths": [
+    100,
+    1000,
+    10000
+  ],
+  "benchmark": true,
+  "training": {
+    "amp": true
+  }
+}

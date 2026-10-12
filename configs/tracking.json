@@ -1,0 +1,4 @@
+{
+  "bytetrack": {"track_thresh": 0.5, "track_buffer": 30, "match_thresh": 0.8, "mot20": false},
+  "ocsort": {"det_thresh": 0.5, "max_age": 30, "min_hits": 3, "iou_threshold": 0.3, "delta_t": 3, "asso_func": "iou", "inertia": 0.2, "use_byte": true}
+}

@@ -1,7 +1,9 @@
 """Configuration, fingerprints and run provenance; no implicit network access."""
+
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import os
 import platform
@@ -45,7 +47,11 @@ def fingerprint(value):
 def merge(base, override):
     result = dict(base)
     for key, value in override.items():
-        result[key] = merge(result[key], value) if isinstance(value, dict) and isinstance(result.get(key), dict) else value
+        result[key] = (
+            merge(result[key], value)
+            if isinstance(value, dict) and isinstance(result.get(key), dict)
+            else value
+        )
     return result
 
 
@@ -85,16 +91,41 @@ def resolve_device(name):
 def provenance(config=None):
     def git(*args):
         try:
-            return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL, text=True).strip()
+            return subprocess.check_output(
+                ["git", *args], stderr=subprocess.DEVNULL, text=True
+            ).strip()
         except (OSError, subprocess.CalledProcessError):
             return None
+
+    libraries = {}
+    for package in (
+        "torch",
+        "torchvision",
+        "numpy",
+        "timm",
+        "transformers",
+        "opencv-python-headless",
+        "mamba-ssm",
+        "flash-linear-attention",
+        "matplotlib",
+        "scipy",
+    ):
+        try:
+            libraries[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            libraries[package] = None
+    git_status = git("status", "--porcelain")
     return {
-        "git_commit": git("rev-parse", "HEAD"), "git_dirty": bool(git("status", "--porcelain")),
-        "python": platform.python_version(), "platform": platform.platform(),
-        "torch": str(torch.__version__), "numpy": np.__version__,
+        "git_commit": git("rev-parse", "HEAD") or os.environ.get("POULTRY_SOURCE_COMMIT"),
+        "git_dirty": bool(git_status) if git_status is not None else None,
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "torch": str(torch.__version__),
+        "numpy": np.__version__,
         "cuda_runtime": torch.version.cuda,
         "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
         "config": config,
+        "libraries": libraries,
     }
 
 
@@ -113,10 +144,12 @@ def tree_map(fn, tree):
 def state_bytes(state):
     """Count unique tensor storage, including retained buffers/views."""
     storages = {}
+
     def count(t):
         storage = t.untyped_storage()
         storages[(str(t.device), storage.data_ptr())] = storage.nbytes()
         return t
+
     tree_map(count, state)
     return sum(storages.values())
 
@@ -125,4 +158,3 @@ def valid_runs(mask):
     """Half-open runs; ignored labels never glue neighboring segments together."""
     edges = np.flatnonzero(np.diff(np.r_[False, mask, False].astype(np.int8)))
     return list(zip(edges[::2].tolist(), edges[1::2].tolist()))
-
