@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="310" viewBox="0 0 1500 310">
+<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#475569"/></marker></defs>
+<rect width="1500" height="310" fill="white"/>
+<g font-family="Arial,sans-serif" fill="#172033" text-anchor="middle">
+<text x="750" y="36" font-size="23" font-weight="bold">Streaming individual-broiler behavior segmentation</text>
+<rect x="35" y="85" width="225" height="92" rx="10" fill="#e2e8f0" stroke="#64748b"/>
+<text x="148" y="124" font-size="19">Provided bird track</text><text x="148" y="151" font-size="16">Frame crop + timestamp</text>
+<rect x="325" y="85" width="225" height="92" rx="10" fill="#dbeafe" stroke="#2563eb"/>
+<text x="438" y="124" font-size="19">Frozen visual encoder</text><text x="438" y="151" font-size="16">One feature per observation</text>
+<rect x="615" y="85" width="250" height="92" rx="10" fill="#fef3c7" stroke="#b45309"/>
+<text x="740" y="124" font-size="19">Causal temporal model</text><text x="740" y="151" font-size="16">State / convolution / K-V cache</text>
+<rect x="930" y="85" width="220" height="92" rx="10" fill="#dcfce7" stroke="#15803d"/>
+<text x="1040" y="124" font-size="19">Current behavior</text><text x="1040" y="151" font-size="16">Per-frame probabilities</text>
+<rect x="1215" y="85" width="250" height="92" rx="10" fill="#ede9fe" stroke="#7c3aed"/>
+<text x="1340" y="124" font-size="19">Jetson profiling</text><text x="1340" y="151" font-size="16">After VM model selection</text>
+<text x="438" y="230" font-size="16">Mode A: cache features for controlled temporal experiments</text>
+<text x="1040" y="260" font-size="16">Mode B: decode + encoder + stateful head on device</text>
+<text x="740" y="299" font-size="14">Reset at sequence boundaries; measure exact window replay and periodic resets separately</text>
+</g>
+<g stroke="#475569" stroke-width="2.5" fill="none" marker-end="url(#arrow)"><path d="M260 131 H313"/><path d="M550 131 H603"/><path d="M865 131 H918"/><path d="M1150 131 H1203"/><path d="M775 177 V205 H710 V179"/></g>
+</svg>
