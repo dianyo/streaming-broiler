@@ -1,0 +1,1 @@
+{"extends": "base.json", "training": {"loss": "weighted_ce"}}

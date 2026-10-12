@@ -1,0 +1,1 @@
+{"extends": "gated_delta.json", "model": {"backend": "fla"}, "training": {"amp": true}}

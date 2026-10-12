@@ -1,0 +1,8 @@
+{
+  "extends": "gated_delta.json",
+  "model": {
+    "hidden_dim": 256,
+    "layers": 4,
+    "heads": 8
+  }
+}

@@ -1,0 +1,1 @@
+{"extends": "../base.json", "model": {"family": "gated_delta", "layers": 4, "heads": 4, "head_dim": 32, "value_expand": 2, "conv_size": 4, "backend": "reference"}}

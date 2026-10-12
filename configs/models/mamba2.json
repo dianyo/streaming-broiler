@@ -1,0 +1,1 @@
+{"extends": "../base.json", "model": {"family": "mamba2", "layers": 4, "expand": 2, "head_dim": 32, "state_dim": 32, "conv_size": 4, "backend": "reference", "chunk_size": 64}}

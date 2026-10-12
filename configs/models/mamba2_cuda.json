@@ -1,0 +1,1 @@
+{"extends": "mamba2.json", "model": {"backend": "mamba_ssm"}, "training": {"amp": true}}

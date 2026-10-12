@@ -1,0 +1,1 @@
+{"extends": "../base.json", "model": {"family": "tcn", "kernel_size": 3}}

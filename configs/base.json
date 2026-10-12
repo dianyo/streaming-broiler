@@ -1,0 +1,11 @@
+{
+  "model": {"family": "tcn", "hidden_dim": 128, "layers": 6, "dropout": 0.1},
+  "training": {
+    "mode": "stateful", "batch_size": 1, "chunk_steps": 256,
+    "epochs": 50, "patience": 10, "warmup_epochs": 3,
+    "learning_rate": 0.0003, "weight_decay": 0.01,
+    "loss": "ce", "focal_gamma": 2, "posture_weight": 0,
+    "grad_clip": 1.0, "amp": false, "seed": 0,
+    "selection_metric": "macro_f1", "cpu_threads": 1
+  }
+}

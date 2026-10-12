@@ -1,0 +1,1 @@
+{"extends": "../base.json", "model": {"family": "transformer", "layers": 4, "heads": 4, "max_context": 300, "ff_expand": 2}}
