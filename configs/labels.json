@@ -1,0 +1,17 @@
+{
+  "target_column": "actions_ground",
+  "posture_column": "postures_ground",
+  "taxonomy": "full",
+  "compound_policy": "categorical",
+  "missing_policy": "ignore",
+  "aliases": {"Out_Of_Sight": "Out_of_sight", "Out_of_Sight": "Out_of_sight"},
+  "out_of_sight": "Out_of_sight",
+  "reduced_classes": ["Walking", "Standing", "Lying", "Eating", "Drinking", "Preening", "Other", "Out_of_sight"],
+  "reduced_action_map": {
+    "Walk": "Walking", "Walking": "Walking", "Locomotion": "Walking",
+    "Eat": "Eating", "Eating": "Eating", "Drink": "Drinking", "Drinking": "Drinking",
+    "Preening": "Preening", "Standing": "Standing", "Lying": "Lying",
+    "Sleeping": "Lying", "Sitting": "Lying", "Out_of_sight": "Out_of_sight"
+  },
+  "reduced_posture_map": {"Standing": "Standing", "Lying": "Lying", "Sitting": "Lying"}
+}
