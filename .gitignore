@@ -1,0 +1,26 @@
+.venv*/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+build/
+dist/
+data/*
+!data/README.md
+artifacts/
+runs/
+third_party/
+checkpoints/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.mp4
+*.zip
+.env
+.env.*
+! .env.example
+uv.lock
+

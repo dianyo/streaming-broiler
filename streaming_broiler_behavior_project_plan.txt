@@ -1,0 +1,906 @@
+Streaming Broiler Behavior Segmentation with Recurrent State Models for Edge Poultry Monitoring
+Project Plan
+
+1. Project Goal
+===============
+
+Develop and evaluate a streaming video model for continuous broiler behavior segmentation using recurrent state models, with emphasis on:
+- Long-horizon temporal understanding
+- Bounded-memory streaming inference
+- Edge deployment on Jetson Orin Nano
+- Accuracy-efficiency tradeoffs compared with conventional temporal models
+
+Primary research question:
+Can recurrent state models such as Mamba-2 or Gated DeltaNet provide better accuracy-efficiency scaling than Transformer-based temporal models for continuous poultry behavior monitoring?
+
+Secondary research questions:
+1. Does longer temporal context improve recognition of broiler behaviors?
+2. Which behaviors benefit most from long-term state?
+3. How robust are recurrent models to occlusion and temporary loss of visibility?
+4. How do recurrent state size, latency, memory use, and power compare with attention-based approaches?
+5. Can the same trained model run as a true streaming system on embedded hardware without repeatedly processing past frames?
+
+
+2. Scope
+========
+
+Core task:
+- Temporal Action Segmentation (TAS) on continuous individual-broiler tracks.
+
+Primary dataset:
+- Big Broiler dataset.
+- Use tracked individual-bird sequences and per-frame behavior labels.
+- Treat tracking as given; do not make detection or tracking part of the core contribution.
+
+Core models:
+- Temporal convolution baseline
+- Transformer baseline
+- Mamba-2
+- Gated DeltaNet
+
+Core deployment target:
+- NVIDIA Jetson Orin Nano
+
+Primary contribution:
+A controlled comparison of temporal sequence models under increasing context length and true streaming inference, including embedded-device deployment.
+
+Not in core scope:
+- Multi-camera tracking
+- Federated learning
+- Full end-to-end detection + tracking + behavior inference
+- VLM/MLLM deployment
+- New poultry data collection
+- Large-scale foundation-model training
+
+
+3. Dataset Preparation
+======================
+
+3.1 Data acquisition
+- Download the Big Broiler dataset and official preprocessing code.
+- Verify dataset license and citation requirements.
+- Preserve the official train/validation/test split if available.
+- If no official split is suitable for TAS, create reproducible splits at the bird/video/session level.
+- Never randomly split individual frames across train/test.
+
+3.2 Initial dataset audit
+Produce a dataset report containing:
+- Number of videos
+- Number of tracked birds
+- Number of usable tracks
+- Sequence-length distribution
+- Per-class frame counts
+- Per-class segment counts
+- Average behavior duration
+- Longest and shortest behavior duration
+- Fraction of frames labeled Out_of_sight
+- Number of behavior transitions per sequence
+- Class imbalance statistics
+
+Required plots:
+- Class-frequency histogram
+- Sequence-length histogram
+- Behavior-duration histogram
+- Example behavior timelines for several birds
+
+3.3 Label policy
+Create one explicit label configuration file.
+
+Required experiments should start with:
+- Full official behavior taxonomy where feasible.
+
+Also define a reduced taxonomy for debugging and robustness:
+- Locomotion / walking
+- Standing
+- Lying / resting
+- Eating
+- Drinking
+- Preening
+- Other
+- Out_of_sight
+
+The reduced taxonomy is only a fallback or auxiliary experiment, not a replacement for the full-label benchmark unless class sparsity makes the full task unusable.
+
+3.4 Track filtering
+Define fixed rules for:
+- Minimum track length
+- Missing frames
+- Invalid crops
+- Heavily truncated tracks
+- Out_of_sight segments
+- Very rare classes
+
+All filtering rules must be logged and reported.
+
+3.5 Frame sampling
+Create configurable sampling rates, for example:
+- Native or near-native FPS for deployment tests
+- Reduced FPS for training efficiency
+
+The sampling rate must remain identical across temporal-model comparisons unless explicitly studied as an ablation.
+
+
+4. Visual Feature Pipeline
+==========================
+
+The main model comparison should isolate the temporal architecture.
+
+4.1 Frame encoder
+Use one common visual encoder for all primary experiments.
+
+Preferred setup:
+- Pretrained lightweight image backbone
+- Frozen initially
+- Extract one feature vector per frame
+
+Possible backbone choices:
+- ConvNeXt-Tiny
+- EfficientNet
+- MobileNetV3
+- Small ViT/DINO-style encoder if compute permits
+
+Selection criteria:
+- Stable pretrained implementation
+- Easy feature extraction
+- Deployable or approximable on Jetson
+- Moderate feature dimensionality
+
+4.2 Feature extraction
+For every tracked-bird crop:
+1. Resize using one fixed preprocessing pipeline.
+2. Apply identical normalization.
+3. Pass through frame encoder.
+4. Save feature vector and timestamp/frame index.
+5. Save labels separately.
+
+Store precomputed features on disk so temporal experiments can be trained quickly.
+
+4.3 Two evaluation modes
+Mode A: Precomputed-feature evaluation
+- Used for most architecture comparisons.
+- Measures temporal-model quality and compute separately.
+
+Mode B: End-to-end streaming evaluation
+- Frame encoder + temporal model.
+- Used for Jetson latency/FPS/power measurement.
+
+
+5. Temporal Models
+==================
+
+All models must consume the same per-frame features and use comparable output heads.
+
+5.1 Temporal ConvNet baseline
+Use a standard temporal convolution or MS-TCN-style model.
+
+Purpose:
+- Strong non-attention temporal baseline
+- Fixed receptive field
+- Efficient streaming reference
+
+Required variants:
+- Small model
+- Capacity-matched model if needed
+
+5.2 Transformer baseline
+Use a causal Transformer encoder.
+
+Requirements:
+- Causal masking
+- Explicit KV-cache implementation for streaming inference
+- Same input dimensionality as recurrent models
+- Parameter count reasonably matched
+
+Measure:
+- Full-window inference
+- Cached autoregressive streaming inference
+
+5.3 Mamba-2
+Implement a causal Mamba-2 temporal model.
+
+Requirements:
+- Same feature input
+- Per-frame output
+- Recurrent/stateful streaming path
+- Expose recurrent state size
+- Ability to reset state at sequence boundaries
+
+5.4 Gated DeltaNet
+Implement Gated DeltaNet as the temporal sequence model.
+
+Requirements:
+- Same feature input/output interface
+- Stateful recurrent inference implementation
+- Explicit state initialization/reset
+- Plain PyTorch recurrent implementation for Jetson if optimized kernels are unavailable
+
+5.5 Model matching
+For fair comparison, record for every model:
+- Number of parameters
+- Hidden dimension
+- Number of layers
+- FLOPs or approximate operations per step
+- Training GPU memory
+- Inference state/KV-cache size
+
+Run at least one approximately capacity-matched configuration across the four model families.
+
+
+6. Training Protocol
+====================
+
+Use a unified training configuration where possible.
+
+Required controls:
+- Same train/validation/test data
+- Same frame features
+- Same label taxonomy
+- Same optimizer family
+- Same number of epochs or early-stopping policy
+- Same random-seed set
+- Same loss function unless a model requires otherwise
+
+Class imbalance:
+Start with standard cross-entropy.
+Then evaluate one imbalance-aware option if needed:
+- Class-weighted cross-entropy
+or
+- Focal loss
+
+Do not change loss independently for individual models during the primary comparison.
+
+Minimum number of seeds:
+- 3 seeds for main comparison if compute allows
+- At least 1 seed for exploratory ablations
+
+Report mean and standard deviation for primary metrics where multiple seeds are used.
+
+
+7. Core Experiments
+===================
+
+Experiment 1: Basic TAS comparison
+----------------------------------
+
+Goal:
+Establish the primary quality comparison.
+
+Models:
+- Temporal ConvNet
+- Causal Transformer
+- Mamba-2
+- Gated DeltaNet
+
+Input:
+Same frame features.
+
+Metrics:
+- Frame-wise accuracy
+- Macro-F1
+- Per-class F1
+- Edit score
+- Segmental F1@10
+- Segmental F1@25
+- Segmental F1@50
+
+Required output:
+Main benchmark table.
+
+Questions:
+- Which model has the best macro-F1?
+- Which model best preserves behavior boundaries?
+- Which model handles rare classes best?
+
+
+Experiment 2: Temporal context length
+-------------------------------------
+
+Goal:
+Determine whether long temporal context is useful.
+
+Evaluate fixed effective contexts, e.g.:
+- 2 s
+- 8 s
+- 30 s
+- 60 s
+- Full available history
+
+For Transformer:
+- Restrict attention/KV history to matching windows.
+- Also report full-history mode if feasible.
+
+For recurrent models:
+- Allow state to propagate for equivalent durations.
+- Include full-history streaming state.
+
+Metrics:
+- Macro-F1
+- Edit score
+- Segmental F1
+- Inference memory
+- Latency per new frame
+
+Required output:
+Accuracy vs context-length plot.
+Memory vs context-length plot.
+Latency vs context-length plot.
+
+Key hypothesis:
+Transformer cost/state grows with temporal history, while recurrent models maintain bounded state.
+
+
+Experiment 3: True streaming inference
+--------------------------------------
+
+Goal:
+Test whether the model can process a video one frame at a time without reprocessing history.
+
+Protocol:
+1. Initialize temporal state.
+2. Send one frame feature.
+3. Emit current behavior prediction.
+4. Update state.
+5. Continue until end of sequence.
+6. Reset only at true sequence boundary.
+
+Compare:
+- Sliding-window temporal convolution
+- Transformer with KV cache
+- Mamba-2 recurrent state
+- DeltaNet recurrent state
+
+Measure:
+- Per-step latency
+- Throughput
+- Temporal-state memory
+- Peak memory
+- Total processing time for full track
+
+Required output:
+Streaming efficiency table.
+
+
+Experiment 4: State-reset / memory-value experiment
+---------------------------------------------------
+
+Goal:
+Test whether the recurrent state genuinely stores useful behavior context.
+
+Conditions:
+- Normal state propagation
+- Reset every 2 s
+- Reset every 8 s
+- Reset every 30 s
+- Random reset locations
+- Full reset every frame
+
+Measure:
+- Macro-F1
+- Edit score
+- Behavior-specific degradation
+
+Interpretation:
+If resetting state degrades certain behaviors substantially, the model is using long-term temporal information rather than acting as a frame classifier.
+
+Required output:
+Performance vs reset interval plot.
+
+
+Experiment 5: Occlusion / Out_of_sight analysis
+-----------------------------------------------
+
+Goal:
+Test robustness around temporary visibility loss.
+
+Create subsets:
+- No Out_of_sight nearby
+- Short occlusion
+- Medium occlusion
+- Long occlusion
+
+Evaluate behavior prediction:
+- Before occlusion
+- Immediately after reappearance
+- Several seconds after reappearance
+
+Questions:
+- Does recurrent state help restore the correct behavior after occlusion?
+- Does stale state hurt?
+- Is explicit state reset beneficial after long occlusion?
+
+Required outputs:
+- F1 vs occlusion duration
+- Recovery-time plot
+- Example timelines
+
+
+Experiment 6: Behavior-transition analysis
+------------------------------------------
+
+Goal:
+Measure whether models correctly identify the start/end of behaviors.
+
+For every transition:
+Behavior A -> Behavior B
+
+Measure:
+- Detection delay
+- Early-switch errors
+- Late-switch errors
+- Boundary F1
+
+Analyze:
+- Common transitions
+- Rare transitions
+- Fast transitions
+- Long-duration behaviors
+
+Required output:
+Transition confusion matrix or top transition-error table.
+
+
+Experiment 7: Long-tail behavior analysis
+-----------------------------------------
+
+Goal:
+Understand which models help rare behaviors.
+
+Group classes by frequency:
+- Frequent
+- Medium
+- Rare
+
+Report:
+- Macro-F1 by group
+- Per-class F1
+- Segmental metrics by group
+
+Optional:
+Run class-weighted loss and check whether model ranking changes.
+
+
+8. Edge Deployment Experiments
+==============================
+
+Target:
+Jetson Orin Nano
+
+8.1 Deployment variants
+At minimum deploy:
+- Best Transformer baseline
+- Best Mamba-2 model
+- Best Gated DeltaNet model
+- Temporal ConvNet baseline
+
+If the visual encoder dominates runtime, profile:
+A. Temporal head only
+B. Full frame encoder + temporal head
+
+8.2 Measurements
+For each model record:
+- Frames per second
+- Mean latency per frame
+- P50 latency
+- P95 latency
+- Peak RAM
+- Peak GPU memory
+- Temporal-state/KV-cache memory
+- Device power draw if available
+- Energy per frame if measurable
+
+8.3 Sequence-length scaling
+Benchmark increasing stream lengths:
+- Short
+- Medium
+- Long
+- Very long continuous stream
+
+The central systems result should show whether memory and latency remain stable as the stream grows.
+
+8.4 Jetson correctness check
+Compare Jetson predictions against desktop/GPU predictions on a fixed sample.
+
+Verify:
+- No major numerical mismatch
+- Correct state reset
+- Stable long-run inference
+- No memory leak
+
+8.5 Real-time target
+Define one operational target, for example:
+- Real-time or faster than selected input FPS
+
+Report whether each model meets it.
+
+
+9. Required Ablations
+=====================
+
+Ablation A: Temporal model
+- TCN
+- Transformer
+- Mamba-2
+- Gated DeltaNet
+
+Ablation B: Context length
+- Short to full-history
+
+Ablation C: State reset
+- Multiple reset intervals
+
+Ablation D: Model capacity
+At least two sizes for best recurrent model, if time allows.
+
+Ablation E: Frame sampling rate
+Optional but valuable:
+- Lower FPS
+- Medium FPS
+- Higher FPS
+
+Purpose:
+Determine whether long temporal memory can compensate for lower sampling rate.
+
+Ablation F: Frozen vs fine-tuned visual encoder
+Optional:
+- Frozen features
+- Fine-tune last stage or full encoder
+
+Only run after temporal-model comparison is stable.
+
+
+10. Error Analysis
+==================
+
+Manually review representative failures from all model families.
+
+Required categories:
+- Occlusion
+- Fast behavior transition
+- Visually similar behaviors
+- Rare behaviors
+- Long-duration behavior
+- Short-duration behavior
+- Out_of_sight
+- Partial bird crop
+- Crowded background
+- Label ambiguity
+
+For each category:
+- Select several sequences
+- Plot ground truth and predictions over time
+- Compare Transformer, Mamba-2, and DeltaNet timelines
+- Note characteristic failure patterns
+
+Aim:
+Explain why recurrent state helps or fails, not only whether the metric improves.
+
+
+11. Optional External-Generalization Experiment
+===============================================
+
+Use another public poultry behavior dataset such as NESTLER or ChickenAct only after core experiments are complete.
+
+Possible experiment:
+- Train representation/model on Big Broiler
+- Evaluate or fine-tune on a second dataset with mapped/common behavior classes
+
+Goal:
+Test whether learned temporal representations transfer across:
+- Environment
+- Camera setup
+- Bird population
+- Labeling protocol
+
+This is a stretch goal, not required for the minimum paper.
+
+
+12. Optional Representation Analysis
+====================================
+
+For Mamba-2 and Gated DeltaNet:
+- Log recurrent state vectors over time
+- Visualize state similarity
+- Compare within-behavior vs between-behavior state changes
+- Measure state changes around behavior transitions
+- Measure state behavior around occlusion
+
+Possible analysis:
+- PCA/UMAP of state by behavior
+- State-distance vs time-to-transition
+- State norm vs Out_of_sight duration
+
+Purpose:
+Provide evidence that the recurrent state captures meaningful long-horizon behavior information.
+
+
+13. Evaluation Metrics
+======================
+
+Primary task metrics:
+- Macro-F1
+- Frame accuracy
+- Edit score
+- Segmental F1@10
+- Segmental F1@25
+- Segmental F1@50
+
+Secondary metrics:
+- Per-class precision/recall/F1
+- Behavior-boundary delay
+- Transition error
+- Recovery after occlusion
+
+Systems metrics:
+- Parameters
+- FLOPs/operations where practical
+- Latency
+- FPS
+- Peak memory
+- Streaming-state memory
+- Power
+- Energy/frame
+
+Primary reporting rule:
+Do not report accuracy alone because behavior classes are imbalanced.
+
+
+14. Experimental Reproducibility Requirements
+=============================================
+
+Repository structure should separate:
+- data/
+- preprocessing/
+- feature_extraction/
+- models/
+- training/
+- evaluation/
+- deployment/
+- configs/
+- scripts/
+
+Every experiment must be config-driven.
+
+Log:
+- Git commit
+- Dataset version
+- Split definition
+- Random seed
+- Model parameters
+- Training settings
+- Hardware
+- Runtime/library versions
+
+Save:
+- Validation/test predictions
+- Per-frame probabilities
+- Per-sequence metrics
+- Runtime profiling logs
+
+Create one command for reproducing each main table/figure.
+
+
+15. Expected Paper Tables
+=========================
+
+Table 1:
+Dataset statistics and label distribution.
+
+Table 2:
+Main TAS accuracy comparison:
+TCN vs Transformer vs Mamba-2 vs Gated DeltaNet.
+
+Table 3:
+Streaming efficiency:
+parameters, state memory, latency, FPS, peak memory.
+
+Table 4:
+Jetson deployment results.
+
+Optional Table 5:
+Per-class / rare-behavior performance.
+
+
+16. Expected Paper Figures
+==========================
+
+Figure 1:
+System overview:
+Bird crop -> frame encoder -> recurrent temporal state -> behavior prediction -> Jetson deployment.
+
+Figure 2:
+Accuracy vs temporal context length.
+
+Figure 3:
+Memory and/or latency vs temporal context length.
+
+Figure 4:
+Example behavior timeline comparing ground truth and multiple models.
+
+Figure 5:
+Performance around occlusion or state-reset experiment.
+
+Optional Figure 6:
+Recurrent-state visualization.
+
+
+17. Minimum Publishable Result
+==============================
+
+The minimum version should contain all of the following:
+
+1. Big Broiler TAS pipeline.
+2. Same visual features for all temporal models.
+3. TCN baseline.
+4. Causal Transformer baseline.
+5. Mamba-2.
+6. Gated DeltaNet.
+7. Standard TAS metrics.
+8. Temporal context-length study.
+9. True streaming inference comparison.
+10. At least one state-memory ablation.
+11. Jetson Orin Nano latency/memory/FPS measurements.
+12. Error analysis.
+
+If time is limited, protect these experiments first.
+
+
+18. Stretch Goals
+=================
+
+Priority 1:
+- External generalization to NESTLER or ChickenAct.
+
+Priority 2:
+- Cross-environment/domain analysis.
+
+Priority 3:
+- State representation analysis.
+
+Priority 4:
+- Frame-rate/energy tradeoff.
+
+Priority 5:
+- Fine-tune visual encoder.
+
+Priority 6:
+- Full video pipeline including detector/tracker.
+
+Priority 7:
+- VLM teacher for pseudo-labeling or rare-behavior annotation.
+
+
+19. Decision Gates
+==================
+
+Gate 1: Dataset usability
+Requirement:
+- Official preprocessing runs.
+- Tracks and labels align correctly.
+- Baseline metrics are plausible.
+
+If not:
+- Reduce taxonomy.
+- Use only high-quality tracks.
+- Fix preprocessing before architecture work.
+
+Gate 2: Temporal modeling works
+Requirement:
+- TCN/Transformer outperform or meaningfully improve over frame-only classifier.
+
+If not:
+- Check whether sampling rate or labels remove temporal information.
+- Quantify frame-only ceiling.
+- Reconsider task setup before adding Mamba/DeltaNet.
+
+Gate 3: Recurrent model value
+Success can be any one of:
+- Better macro-F1
+- Better segmental F1
+- Better long-context scaling
+- Better memory scaling
+- Better Jetson latency
+- More robust occlusion recovery
+
+The project does not require recurrent models to win every accuracy metric.
+
+Gate 4: Jetson deployment
+Requirement:
+- At least one recurrent model runs statefully on-device.
+- Runtime remains stable for long streams.
+
+If optimized kernels fail:
+- Use a simple PyTorch recurrent implementation.
+- Prioritize correct streaming behavior over kernel optimization.
+
+
+20. Risks and Mitigations
+=========================
+
+Risk: Severe label imbalance.
+Mitigation:
+- Macro-F1
+- Per-class analysis
+- Class weighting
+- Reduced-label debugging task
+
+Risk: Gated DeltaNet optimized kernels do not run on Jetson.
+Mitigation:
+- Implement explicit recurrent update in PyTorch.
+
+Risk: Visual encoder dominates runtime.
+Mitigation:
+- Report temporal-head-only and end-to-end runtime separately.
+
+Risk: Long-context accuracy does not improve.
+Mitigation:
+- This remains a useful finding if recurrent models maintain similar accuracy with much lower memory/latency.
+
+Risk: Transformer KV cache is already efficient enough.
+Mitigation:
+- Compare state memory scaling and very long streams.
+- Emphasize bounded recurrent state rather than only raw FPS.
+
+Risk: Big Broiler benchmark paper overlaps with architecture comparison.
+Mitigation:
+- Keep novelty centered on streaming-state behavior, context scaling, state-reset analysis, and embedded deployment.
+
+Risk: Model ranking is unstable.
+Mitigation:
+- Use multiple seeds and parameter-matched configurations.
+
+
+21. Project Deliverables
+========================
+
+Code:
+- Reproducible preprocessing
+- Feature extractor
+- TCN
+- Transformer
+- Mamba-2
+- Gated DeltaNet
+- Streaming inference API
+- Evaluation scripts
+- Jetson profiling scripts
+
+Data artifacts:
+- Reproducible dataset splits
+- Cached frame features
+- Prediction files
+- Profiling logs
+
+Research artifacts:
+- Main benchmark table
+- Context-length plots
+- Streaming-memory/latency plots
+- Jetson table
+- Error-analysis timelines
+- State-reset analysis
+
+Final deliverable:
+A workshop paper centered on the claim that continuous poultry monitoring should be treated as a streaming state-estimation problem, and that recurrent state models provide a practical accuracy-efficiency alternative to attention-based temporal models for long-horizon edge deployment.
+
+
+22. Recommended Execution Order
+===============================
+
+1. Download and audit Big Broiler.
+2. Reproduce official preprocessing.
+3. Build frame-only classifier as a sanity check.
+4. Precompute visual features.
+5. Train TCN baseline.
+6. Train causal Transformer.
+7. Add Mamba-2.
+8. Add Gated DeltaNet.
+9. Lock primary model configurations.
+10. Run main TAS comparison.
+11. Run context-length experiment.
+12. Run streaming inference benchmark.
+13. Run state-reset experiment.
+14. Run occlusion and transition analyses.
+15. Deploy selected models on Jetson.
+16. Run Jetson long-stream profiling.
+17. Perform qualitative error analysis.
+18. Run optional transfer/generalization experiments.
+19. Generate paper tables and figures.
+20. Freeze results and write final paper.

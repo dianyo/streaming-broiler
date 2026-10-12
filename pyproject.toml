@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "streaming-poultry"
+version = "0.1.0"
+description = "Reproducible streaming broiler temporal action segmentation experiments"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26,<3", "torch>=2.7,<2.12"]
+
+[project.optional-dependencies]
+vision = ["timm>=1.0.20,<2", "torchvision>=0.22,<0.27", "opencv-python-headless>=4.10,<5", "Pillow>=10,<13", "transformers>=4.56,<6"]
+plots = ["matplotlib>=3.8,<4"]
+tracking = ["scipy>=1.11,<2"]
+dev = ["ruff>=0.11,<1"]
+
+[project.scripts]
+poultry = "poultry.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
