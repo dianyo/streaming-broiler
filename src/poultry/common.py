@@ -107,6 +107,8 @@ def provenance(config=None):
         "opencv-python-headless",
         "mamba-ssm",
         "flash-linear-attention",
+        "fla-core",
+        "triton",
         "matplotlib",
         "scipy",
     ):

@@ -1,8 +1,10 @@
 # Optional scans; install after torch and run check-kernels before experimentation.
-mamba-ssm==2.2.6.post3
-# FLA is installed from a caller-specified commit, see install_kernels.sh.
+mamba-ssm==2.3.2.post1
+# Only FLA's kernels are needed; explicitly select its CUDA backend dependencies.
+fla-core[cuda]==0.5.2
 einops>=0.8,<1
 packaging>=24,<27
 ninja>=1.11,<2
 setuptools>=68
+wheel>=0.43,<1
 

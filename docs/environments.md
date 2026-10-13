@@ -3,21 +3,33 @@
 | Environment | Purpose | Policy |
 | --- | --- | --- |
 | Existing local Python | CPU correctness/synthetic fixtures | No installs or downloads performed |
-| `.venv` on Linux | Data, frozen features, training, evaluation | `uv`, initial constraints, explicit CUDA wheel index |
+| `.venv` on Linux | Data, frozen features, training, evaluation | `uv`, Torch 2.14.1 / vision 0.29.1, explicit CUDA wheel index |
 | NGC Docker | Optional main pipeline | Caller selects image; its Torch/torchvision ABI pair is retained |
 | `.venv-kernels` if needed | Mamba/FLA training kernels | Separate stack allowed; same core model/checkpoint format |
 | `.venv-tracking` | Legacy ByteTrack/OC-SORT/TrackEval | Python 3.10, NumPy 1.23, CPU Torch; no detector training |
 | Jetson JetPack environment | Stateful inference/profiling | Device-compatible NVIDIA Torch build; reference recurrence |
 
-The broad project dependencies describe supported API requirements, while `primary.constraints.txt` is a reproducible starting stack for the main remote environment. CUDA compatibility depends on GPU architecture, driver, wheel runtime and any extension build toolkit. No generic newest-NGC promise is made. Do not overwrite an NGC Torch installation with an unrelated torchvision wheel.
+The broad project dependencies allow the portable APIs, while `primary.constraints.txt` pins the modern main VM target. As researched on 2026-10-13, PyTorch publishes **2.14.1** and torchvision **0.29.1**, including Python 3.11 Linux wheels at both [cu132](https://download.pytorch.org/whl/cu132/torch/) and [cu130](https://download.pytorch.org/whl/cu130/torch/). [Torchvision's CUDA 13.2 index](https://download.pytorch.org/whl/cu132/torchvision/) contains the matching build. CUDA 13.2 is the preferred target; CUDA 13.0 is an explicit provider-driver alternative with the same Torch/vision pair. Neither has been GPU-validated in this repository. The CPU suite has been run on the already installed Torch 2.11.0.
 
-For optimized training, choose an exact FLA commit and record it:
+For a fresh Linux VM, prefer a driver **>=595.45.04** with cu132, or **>=580.65.06** with cu130. These are the corresponding GA toolkit driver versions in [NVIDIA's CUDA 13.2 release notes](https://docs.nvidia.com/cuda/archive/13.2.0/cuda-toolkit-release-notes/index.html). CUDA 13.x minor compatibility can allow some binaries on earlier 580-series drivers; [PTX JIT has additional restrictions](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html), so the lower family minimum is not our Triton setup recommendation. Use a supported driver for the specific GPU and provider.
+
+The CUDA version displayed by `nvidia-smi` describes driver capability; `torch.version.cuda` records the installed wheel runtime; `nvcc --version` identifies the optional development toolkit. These can differ. Ordinary Torch wheels provide their CUDA runtime dependencies; compiling Mamba's released extension additionally needs a compatible CUDA development toolkit and compiler. A recent driver and a newer Torch wheel do not automatically guarantee that every third-party extension builds.
+
+The previous Torch 2.7.1 / cu126 choice was an unvalidated conservative starting point, not a measured compatibility requirement. It is no longer the main setup. Keep any necessary older baseline environment isolated rather than imposing its requirements on the main experiments. NGC Docker uses the image's Torch/torchvision ABI pair and now constrains those installed versions while adding dependencies. Do not apply the standalone VM constraints to an NGC development build.
+
+For optimized training, install the released, pinned kernel packages after the main setup:
 
 ```bash
-POULTRY_FLA_REVISION=EXACT_COMMIT_SHA bash scripts/install_kernels.sh
+bash scripts/install_kernels.sh
 ```
 
-The script installs Mamba 2.2.6.post3, FLA at that commit, freezes the environment, and runs a forward/gradient parity check against the reference scans. Choose a version-compatible FLA revision; the current upstream API used by the adapter is documented in the source. Failure is a remote compatibility gate, not permission to skip correctness checks. `nvcc`/a compatible CUDA toolkit may be needed for Mamba installation. If required, create an isolated `.venv-kernels`, install the project and matching Torch there, and point `POULTRY_KERNEL_PYTHON` at that environment's Python. Keep its freeze with the run.
+The script installs [mamba-ssm 2.3.2.post1](https://pypi.org/project/mamba-ssm/2.3.2.post1/) and [fla-core 0.5.2](https://pypi.org/project/fla-core/0.5.2/) with its CUDA extra. The model stays **Mamba-2**; updating the library does not switch it to Mamba-3. Only FLA kernels are needed by our Gated DeltaNet adapter. This avoids an unspecified source commit and selects the backend dependencies explicitly, as required by [FLA's current packaging](https://github.com/fla-org/flash-linear-attention/blob/main/INSTALL.md).
+
+`preserve_torch_stack.py` captures installed Torch, torchvision, Triton and NVIDIA package versions before either main dependencies or kernels are added. The CUDA wheel suffix and NGC build identifier are retained in these constraints. Kernel installs must satisfy this stack; they cannot silently upgrade/downgrade it. The environment is then frozen, and the script runs a forward/gradient parity check against the reference scans. Failure is a remote compatibility gate, not permission to skip correctness checks.
+
+The pinned Mamba release still imports `selective_scan_cuda` during package initialization, although this project uses its Triton SSD scan. Its [release setup source](https://github.com/state-spaces/mamba/blob/v2.3.2.post1/setup.py) may fall back to compiling the extension if no wheel matches Torch/Python/CUDA/ABI. Install a matching development toolkit (13.2 for cu132 or 13.0 for cu130), a supported C++ compiler, and allow build RAM; do not assume behavior documented for unreleased `main` applies to this release. `MAX_JOBS=4 bash scripts/install_kernels.sh` limits build parallelism if necessary. Optional `causal-conv1d` and FlashAttention packages are not required by our adapters.
+
+If a kernel release fails on the modern main stack, investigate/pin its compatible release in an isolated `.venv-kernels`, install the project and matching Torch there, and point `POULTRY_KERNEL_PYTHON` at that environment's Python. Keep its freeze with the run and pass parity before the optimized sweep. Use separate result directories and disclose any stack differences in comparisons.
 
 Reference recurrent models have no Triton dependency and can run with the main environment. They are a correctness/deployment path; long-sequence reference training may be slow. Use `configs/experiments/main.json` for that path and `main_cuda.json` only after the kernel gate. CUDA one-frame measurements explicitly profile the PyTorch recurrent step, not an optimized fused decode kernel.
 

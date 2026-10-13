@@ -5,11 +5,13 @@ if [[ $(uname -s) != Linux ]]; then
   exit 1
 fi
 POULTRY_PYTHON=${POULTRY_PYTHON:-python3.11}
-POULTRY_TORCH_INDEX=${POULTRY_TORCH_INDEX:?Set a PyTorch wheel index compatible with the VM driver, e.g. https://download.pytorch.org/whl/cu126}
+POULTRY_TORCH_INDEX=${POULTRY_TORCH_INDEX:?Set a PyTorch wheel index compatible with the VM driver, preferably https://download.pytorch.org/whl/cu132 (see docs/environments.md)}
 uv venv --python "$POULTRY_PYTHON" --no-python-downloads .venv
-uv pip install --python .venv/bin/python torch==2.7.1 torchvision==0.22.1 --index-url "$POULTRY_TORCH_INDEX"
-uv pip install --python .venv/bin/python -c environments/primary.constraints.txt -e '.[vision,plots,tracking]'
+uv pip install --python .venv/bin/python -c environments/primary.constraints.txt torch torchvision --index-url "$POULTRY_TORCH_INDEX"
 mkdir -p artifacts/environment
+.venv/bin/python scripts/preserve_torch_stack.py --output artifacts/environment/primary-stack.constraints.txt
+uv pip install --python .venv/bin/python -c environments/primary.constraints.txt \
+  -c artifacts/environment/primary-stack.constraints.txt -e '.[vision,plots,tracking]'
 uv pip freeze --python .venv/bin/python > artifacts/environment/primary.freeze.txt
 .venv/bin/python -m poultry doctor > artifacts/environment/doctor.json
 git rev-parse HEAD > artifacts/environment/source_commit.txt

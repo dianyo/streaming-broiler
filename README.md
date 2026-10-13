@@ -29,15 +29,19 @@ The smoke generates tiny annotation/feature fixtures and trains all five familie
 
 ## Remote VM setup
 
-Run these steps **on Linux on the remote machine**. An installed Python 3.11 and `uv` are expected; choose the CUDA wheel index after inspecting the NVIDIA driver. The setup scripts deliberately do not run on the local macOS machine.
+Run these steps **on Linux on the remote machine**. An installed Python 3.11 and `uv` are expected. The primary target is **Torch 2.14.1 / torchvision 0.29.1 / CUDA 13.2**. Prefer a VM driver at least 595.45.04 for this stack, including Triton JIT; inspect `nvidia-smi` first. The setup scripts deliberately do not run on the local macOS machine.
 
 ```bash
-POULTRY_TORCH_INDEX=https://download.pytorch.org/whl/cu126 bash scripts/setup_remote.sh
+POULTRY_TORCH_INDEX=https://download.pytorch.org/whl/cu132 bash scripts/setup_remote.sh
 source .venv/bin/activate
 python -m poultry doctor
 ```
 
-The initial constraints use Torch 2.7.1 / torchvision 0.22.1. This is a starting VM stack, not a claim of CUDA verification. Environment freezes and runtime provenance are saved under `artifacts/environment/`. If you change the stack, preserve its exact freeze alongside the experiment artifacts. `uv.lock` can be tracked when a VM-specific uv project lock is established; no lock was fabricated locally.
+These versions have published [Torch CUDA 13.2 wheels](https://download.pytorch.org/whl/cu132/torch/) and [matching torchvision wheels](https://download.pytorch.org/whl/cu132/torchvision/); the [NVIDIA release notes](https://docs.nvidia.com/cuda/archive/13.2.0/cuda-toolkit-release-notes/index.html) give the driver pairing. They replace the unvalidated older starting pins. If the provider supports only a CUDA 13.0 driver, select `https://download.pytorch.org/whl/cu130` with the same Torch/vision versions; see the driver details in [environment notes](docs/environments.md). GPU validation of either stack remains a remote step.
+
+Environment freezes and runtime provenance are saved under `artifacts/environment/`. Later installs constrain the installed Torch/CUDA/Triton versions, including wheel suffixes, to avoid silently replacing the selected stack. If you change the stack, preserve its exact freeze alongside the experiment artifacts. `uv.lock` can be tracked when a VM-specific uv project lock is established; no lock was fabricated locally.
+
+Recommended initial VM: **one L40S 48 GB, 16 vCPU, 64 GB RAM and 500 GB SSD**, running Linux with `uv`. RTX 5090 32 GB and RTX 4090 24 GB are alternatives for the current frozen-feature experiments. See [GPU sizing](docs/gpu_vm.md) for the reasoning, tradeoffs and remote validation sequence.
 
 Optional Docker uses your explicitly chosen NGC image and preserves its Torch/torchvision pair:
 
@@ -49,7 +53,7 @@ docker run --gpus all --rm -it -v "$PWD/data:/workspace/Poultry/data" \
   poultry bash
 ```
 
-See [environment notes](docs/environments.md) for isolated kernels and legacy trackers. No particular VM GPU, driver or NGC tag is assumed.
+See [environment notes](docs/environments.md) for isolated kernels and legacy trackers. Choose the NGC tag against the actual VM driver; the container does not use the standalone VM's Torch pins.
 
 ## Acquire assets remotely
 
