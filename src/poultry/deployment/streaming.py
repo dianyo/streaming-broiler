@@ -29,6 +29,11 @@ class StreamingPredictor:
             raise ValueError(
                 "cached_window applies only to Transformer; use periodic_reset or replay_window"
             )
+        # Each new engine starts from the declared architecture, even when a
+        # previous cached-window/full-history engine reused and mutated this model.
+        if model.family == "transformer":
+            for block in model.blocks:
+                block.mixer.max_context = model.config.get("max_context")
         self.window = self.protocol.get("seconds")
         if self.mode in {"periodic_reset", "replay_window", "cached_window"}:
             if self.mode == "periodic_reset" and "steps" in self.protocol:

@@ -1,5 +1,5 @@
 # Modern remote Linux target, researched 2026-10-13; GPU validation remains pending.
-# Prefer cu132; cu130 uses this same Torch/vision pair with a different runtime.
+# The checkpoint workflow uses cu130 for the installed CUDA 13.0 VM.
 # setup_remote.sh installs these two packages from the explicit PyTorch index.
 torch==2.14.1
 torchvision==0.29.1

@@ -7,12 +7,28 @@ the same one-frame reference recurrence. See docs/research.md for primary source
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from poultry.models.layers import CausalConv, RMSNorm
+
+
+@contextmanager
+def ieee_scan_precision():
+    """Keep fp32 scan matrix products comparable to the portable recurrence.
+
+    Triton defaults float32 dot products to TF32 independently of Torch's flags.
+    Its scoped knob also enters the compilation cache key, so IEEE and TF32
+    binaries cannot share a disk-cache entry. Apply consistently to both scans.
+    """
+    import triton
+
+    with triton.knobs.language.scope():
+        triton.knobs.language.fp32_default = "ieee"
+        yield
 
 
 def mamba_scan(x, dt, a, b, c, d, state=None):
@@ -111,17 +127,18 @@ class Mamba2Mixer(nn.Module):
                 )
             from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
 
-            y, final = mamba_chunk_scan_combined(
-                x,
-                dt,
-                a,
-                b[:, :, None],
-                c[:, :, None],
-                self.chunk_size,
-                D=self.d,
-                initial_states=initial,
-                return_final_states=True,
-            )
+            with ieee_scan_precision():
+                y, final = mamba_chunk_scan_combined(
+                    x,
+                    dt,
+                    a,
+                    b[:, :, None],
+                    c[:, :, None],
+                    self.chunk_size,
+                    D=self.d,
+                    initial_states=initial,
+                    return_final_states=True,
+                )
         else:
             y, final = mamba_scan(x, dt, a, b, c, self.d, initial)
         # Mamba2Simple's gate-before-normalization convention.
@@ -158,8 +175,11 @@ class GatedDeltaMixer(nn.Module):
         q, k, v = F.silu(qkv).split(
             [self.heads * self.key_dim, self.heads * self.key_dim, self.heads * self.value_dim], -1
         )
-        q = F.normalize(q.reshape(bsz, length, self.heads, self.key_dim), dim=-1)
-        k = F.normalize(k.reshape(bsz, length, self.heads, self.key_dim), dim=-1)
+        # CUDA autocast promotes normalize to fp32, while V remains bf16. FLA's
+        # matrix products require matching Q/K/V dtypes. Normalize accurately,
+        # then restore the projection dtype in BOTH scans so their AMP contract agrees.
+        q = F.normalize(q.reshape(bsz, length, self.heads, self.key_dim), dim=-1).to(qkv.dtype)
+        k = F.normalize(k.reshape(bsz, length, self.heads, self.key_dim), dim=-1).to(qkv.dtype)
         v = v.reshape(bsz, length, self.heads, self.value_dim)
         decay, beta = self.gates(u).chunk(2, -1)
         log_decay = -self.a_log.float().exp() * F.softplus(decay.float() + self.dt_bias.float())
@@ -170,11 +190,23 @@ class GatedDeltaMixer(nn.Module):
                 raise RuntimeError(
                     "FLA scan requires CUDA; select reference for CPU/Jetson correctness checks"
                 )
-            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+            from fla.ops.gated_delta_rule import (chunk_gated_delta_rule,
+                                                 fused_recurrent_gated_delta_rule)
 
-            y, final = chunk_gated_delta_rule(
-                q, k, v, log_decay, beta, initial_state=initial, output_final_state=True
-            )
+            if q.dtype == torch.float32 and not torch.is_grad_enabled():
+                # FLA's native inference recurrence uses fp32 state/reductions. Its
+                # chunk WY solver retains lower-precision internal products even
+                # with IEEE Triton defaults, and measurably drifts in fp32 eval.
+                # Choose the inference kernel explicitly; never switch backends.
+                y, final = fused_recurrent_gated_delta_rule(
+                    q=q, k=k, v=v, g=log_decay, beta=beta,
+                    initial_state=initial, output_final_state=True,
+                )
+            else:
+                with ieee_scan_precision():
+                    y, final = chunk_gated_delta_rule(
+                        q, k, v, log_decay, beta, initial_state=initial, output_final_state=True
+                    )
         else:
             y, final = delta_scan(q, k, v, log_decay, beta, initial)
         gate = self.output_gate(u).reshape(bsz, length, self.heads, self.value_dim)

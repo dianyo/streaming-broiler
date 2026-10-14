@@ -3,13 +3,15 @@
 | Environment | Purpose | Policy |
 | --- | --- | --- |
 | Existing local Python | CPU correctness/synthetic fixtures | No installs or downloads performed |
-| `.venv` on Linux | Data, frozen features, training, evaluation | `uv`, Torch 2.14.1 / vision 0.29.1, explicit CUDA wheel index |
+| `.venv` on Linux | Data, frozen features, training, evaluation | `uv`, Torch 2.14.1 / vision 0.29.1, cu130 for the current VM |
 | NGC Docker | Optional main pipeline | Caller selects image; its Torch/torchvision ABI pair is retained |
 | `.venv-kernels` if needed | Mamba/FLA training kernels | Separate stack allowed; same core model/checkpoint format |
 | `.venv-tracking` | Legacy ByteTrack/OC-SORT/TrackEval | Python 3.10, NumPy 1.23, CPU Torch; no detector training |
 | Jetson JetPack environment | Stateful inference/profiling | Device-compatible NVIDIA Torch build; reference recurrence |
 
-The broad project dependencies allow the portable APIs, while `primary.constraints.txt` pins the modern main VM target. As researched on 2026-10-13, PyTorch publishes **2.14.1** and torchvision **0.29.1**, including Python 3.11 Linux wheels at both [cu132](https://download.pytorch.org/whl/cu132/torch/) and [cu130](https://download.pytorch.org/whl/cu130/torch/). [Torchvision's CUDA 13.2 index](https://download.pytorch.org/whl/cu132/torchvision/) contains the matching build. CUDA 13.2 is the preferred target; CUDA 13.0 is an explicit provider-driver alternative with the same Torch/vision pair. Neither has been GPU-validated in this repository. The CPU suite has been run on the already installed Torch 2.11.0.
+The broad project dependencies allow the portable APIs, while `primary.constraints.txt` pins the main VM target. PyTorch publishes **2.14.1** and torchvision **0.29.1** at [cu130](https://download.pytorch.org/whl/cu130/torch/) and [the matching vision index](https://download.pytorch.org/whl/cu130/torchvision/). The current VM uses CUDA 13.0, driver 580.178.04 and an A100-SXM4 40 GB. All five reference model families passed the synthetic GPU checkpoint on uv-managed Python 3.12.15. This establishes CUDA execution and reference streaming correctness, not Big Broiler accuracy or optional scan-kernel parity.
+
+Torch 2.14 may invoke Triton during ordinary eager backward operations. This VM's system Python lacked `Python.h`, causing the first recurrent-gradient smoke to fail. `setup_remote.sh` now checks headers and uses a project-local uv-managed Python when necessary; no system package installation is required. The first environment is preserved as `.venv-system-without-headers`; the working stack is `.venv`. Exact versions and doctor output are under `artifacts/environment/`.
 
 For a fresh Linux VM, prefer a driver **>=595.45.04** with cu132, or **>=580.65.06** with cu130. These are the corresponding GA toolkit driver versions in [NVIDIA's CUDA 13.2 release notes](https://docs.nvidia.com/cuda/archive/13.2.0/cuda-toolkit-release-notes/index.html). CUDA 13.x minor compatibility can allow some binaries on earlier 580-series drivers; [PTX JIT has additional restrictions](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html), so the lower family minimum is not our Triton setup recommendation. Use a supported driver for the specific GPU and provider.
 
@@ -39,7 +41,7 @@ Legacy tracking setup:
 bash scripts/setup_tracking.sh
 ```
 
-Trackers import from separate pinned local checkouts; their detector dependencies/training code are not imported intentionally. The standalone adapter avoids importing the main package in the older Python environment. This setup has not been executed locally; optional upstream dependency/API changes may need adjustment on the VM.
+Trackers import from separate pinned local checkouts; their detector dependencies/training code are not imported intentionally. The standalone adapter avoids importing the main package in the older Python environment. The GPU VM now has a validated isolated environment with uv-managed Python 3.10.22 and headers, NumPy 1.23.5 and Torch 2.0.1+cpu. Both upstream association adapters and the TrackEval public API passed real-release smoke checks. Exact revisions and environment freezes are under `artifacts/environment/tracking*`; full tracking measurements and their detection/result hashes are under `runs/tracking`. Ground-truth box inputs make this an oracle association diagnostic.
 
 The Docker container sets Hugging Face offline flags by default. Acquire weights with the host helper before mounting them, or perform the explicit acquisition step in a separate remote environment. No training/inference code calls `torch.hub`, `requests` or a pretrained-model automatic downloader.
 
