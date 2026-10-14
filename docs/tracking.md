@@ -1,44 +1,69 @@
-# Separate fixed-detection tracking experiments
+# Independent native-FPS tracking experiment
 
-The behavior benchmark uses released tracks. Tracking experiments measure association independently, with identical per-video detection files for each tracker. No MambaMOT implementation is claimed; no mandatory dependency or failing placeholder is introduced for it.
+Behavior segmentation uses released identities. This experiment measures association separately: both trackers consume identical immutable detection CSVs, with one update per native frame including empty frames. Default detections are valid GT boxes scored 1. This is an **oracle association diagnostic**, not a detector benchmark or the behavior test selection.
 
-On the remote VM, acquire pinned sources and create the older CPU environment:
+## Pinned sources and isolated environment
+
+The acquired [ByteTrack](https://github.com/ifzhang/ByteTrack), [OC-SORT](https://github.com/noahcao/OC_SORT), and [TrackEval](https://github.com/JonathonLuiten/TrackEval) checkouts are pinned to:
+
+| Source | Commit |
+| --- | --- |
+| ByteTrack | d1bf0191adff59bc8fcfeaa0b33d3d1642552a99 |
+| OC-SORT | 8462e7e729a93ccd3bd995c0a79a890336cb3a0b |
+| TrackEval | 12c8791b303e0a0b50f753af204249e622d0281a |
+
+Use the existing acquisition helper with `--revision EXACT_COMMIT --execute` and fresh destinations under `third_party/`. Resolved revisions are recorded beside each checkout.
 
 ```bash
-python scripts/download_assets.py bytetrack --destination third_party/ByteTrack --execute
-python scripts/download_assets.py ocsort --destination third_party/OC_SORT --execute
-python scripts/download_assets.py trackeval --destination third_party/TrackEval --execute
+export UV_CACHE_DIR="$PWD/.tools/uv-cache"
+export UV_PYTHON_INSTALL_DIR="$PWD/.tools/python"
 bash scripts/setup_tracking.sh
 ```
 
-Use `--revision EXACT_COMMIT` when promoting these runs to a reproducible benchmark. Resolved revisions are recorded. TrackEval is executed in the tracker environment with its pinned numerical dependencies.
+The executed isolated environment uses uv-managed Python **3.10.22** with `Python.h`, NumPy **1.23.5**, and CPU Torch **2.0.1+cpu**. Primary cu130 training remains separate. The older NumPy aliases used by these upstream sources require their pinned numerical environment. Freeze, header information, and setup log are in `artifacts/environment/tracking*`.
 
-Export native-FPS GT and detections using the main environment:
+ByteTrack's untouched association sources load through a `yolox` namespace, bypassing its top-level detector initializer. No torchvision, detector checkpoint, detector training code, or GPU workload is needed. OC-SORT uses its unmodified association modules. Each worker caps BLAS/OpenMP/Torch at one CPU thread, and the driver allows at most four workers.
 
-```bash
-python -m poultry tracking-export --raw-root data/raw/big-broiler --output data/tracking
-```
-
-Default detections are the valid released GT boxes with score=1. This is an **oracle association diagnostic**, not an end-to-end detector/tracker baseline. It tests identity association when localization is provided and is explicitly labelled in the manifest. For real fixed detector outputs, pass `--detections-root YOUR_DETECTION_DIRECTORY`. Every file must be `VIDEO_STEM.csv` with `frame,x1,y1,x2,y2,score`: MOT **one-based frame numbers**, absolute native pixel xyxy coordinates, finite scores in [0,1]. Upstream annotations default to zero-based native frames; override `--frame-index-base` only after checking the release.
-
-Each canonical detection CSV has a checksum; mutation is rejected before a tracker runs. Native image dimensions/FPS/length are probed from the actual video. Missing detections still trigger one update for every native frame. All valid GT tracks are exported; this tracking benchmark does not reuse the behavior track-level test selection. Define independent tracker train/test video sets if later training a learned motion model.
-
-Materialize/run each adapter:
+## Full-release export and annotation policy
 
 ```bash
-python -m poultry tracking-run --export data/tracking --tracker bytetrack \
-  --repo third_party/ByteTrack --python .venv-tracking/bin/python --execute
-python -m poultry tracking-run --export data/tracking --tracker ocsort \
-  --repo third_party/OC_SORT --python .venv-tracking/bin/python --execute
+.tools/uv run --no-sync poultry tracking-export \
+  --raw-root data/remote/full_raw/big-broiler --output data/remote/tracking
 ```
 
-Removing `--execute` just writes the command plan. `configs/tracking.json` controls thresholds and age buffers. The adapter writes MOT results plus upstream commit, fixed-detection SHA256 and measured processing time. Detection compute is excluded. Do not claim detector quality from association-only FPS or GT detections.
+Actual video dimensions, FPS, and frame counts determine bounds. Source frames convert from the declared base (default zero) to MOT's one-based convention without content shifts. Before-start and past-EOF annotations are excluded with original frame/CSV-line evidence. All rows for ambiguous duplicate `(frame, track)` keys are excluded rather than choosing one box. Invalid normalized boxes are excluded and counted.
 
-Evaluate HOTA, Identity/IDF1 and CLEAR/MOTA:
+The complete export contains **102 videos, 990,085 frames at 25 FPS, and 6,660,298 valid GT boxes**. It excludes 336 before-start rows, 154 past-EOF rows, 9,594 invalid-box rows, and 34 rows belonging to duplicate keys. All released videos are included, including videos excluded from the separate behavior protocol.
+
+`tracking_manifest.json` records source video/annotation, GT, and detection SHA256 hashes and the frame policy. `exclusions/<video>.jsonl` and `excluded_annotations.jsonl` retain bounds/duplicate evidence; `export_status.json` reports progress. Python API `resume=True` verifies completed exports and repairs changed generated files. `out_of_video_policy="error"` provides strict bounds rejection.
+
+For a real fixed detector, pass `--detections-root` containing per-video absolute-pixel CSVs with `frame,x1,y1,x2,y2,score`. The adapter checks scores/coordinates and rejects detection mutation. Report detector quality and compute separately. The full driver below explicitly requires the oracle source.
+
+## Execute and inspect results
 
 ```bash
-source .venv-tracking/bin/activate
-bash scripts/evaluate_tracking.sh third_party/TrackEval data/tracking
+.tools/uv run --no-project --python .venv-tracking/bin/python \
+  scripts/run_tracking_experiments.py --export data/remote/tracking \
+  --output runs/tracking --workers 4
 ```
 
-The MOTChallenge adapter uses class ID 1 and TrackEval's `pedestrian` class name solely to fit that evaluator's schema; these annotations and trackers still describe broilers. Results live under `data/tracking/trackers/BROILER-test/{bytetrack,ocsort}`. External upstream execution remains a VM validation step. Local generated-data tests cover coordinate conversion, frame alignment, export structure and immutable detection metadata.
+The driver executes all 204 video/tracker jobs, then TrackEval HOTA, CLEAR, and Identity metrics. `configs/tracking.json` supplies unchanged thresholds; no dataset-specific tuning is claimed. Class ID 1 / TrackEval's `pedestrian` name is only the MOTChallenge schema convention; the subjects remain broilers.
+
+The completed full-release diagnostic produced these combined results. All 204 result-file hashes were verified after evaluation.
+
+| Tracker | HOTA (%) | IDF1 (%) | MOTA (%) | Identity switches | Association loop FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ByteTrack | 90.107 | 85.947 | 99.890 | 1,944 | 807.5 |
+| OC-SORT | 91.234 | 86.472 | 99.712 | 1,855 | 643.1 |
+
+OC-SORT has higher identity-sensitive scores and fewer identity switches; ByteTrack has higher MOTA and measured association throughput. These are oracle-box association results with untuned defaults, not detector or Jetson results. The exact combined and per-video TrackEval tables are retained under each tracker folder.
+
+Plans, live `status.json`, events, exact TrackEval command, and per-video logs are retained. MOT results live under `runs/tracking/trackers/BROILER-test/{bytetrack,ocsort}/data`. Per-result metadata contains upstream commit, config, detection/metadata/result hashes, frame count, association seconds/FPS, and thread cap. Completed results are reused only after hash/config verification; partial temporary outputs are regenerated.
+
+After evaluation, `runs/tracking/research_proof.json` contains combined HOTA/IDF1/MOTA and other metrics, evaluator summary/table hashes, every video result's provenance, source/exclusion counts, the environment freeze hash, source snapshot, and limitations. HOTA/IDF1/MOTA are percentages; detection/identity count fields remain counts. Aggregate association FPS is processed native frames divided by association seconds. This loop includes tracker updates, MOT output writing, and throttled progress snapshots; it excludes imports, input loading, detector compute, and evaluator time. It is CPU throughput, not Jetson timing. Per-video association times survive verified resume; final-session wall time is labeled separately.
+
+TrackEval runs through `scripts/run_trackeval.py` with typed Python API configuration. This avoids the pinned upstream CLI parser turning a `None`-default path, such as its sequence map, into a list; upstream evaluator and metric sources remain unchanged.
+
+Single-tracker `poultry tracking-run` remains available; without `--execute` it writes a plan. `scripts/evaluate_tracking.sh` supports the original co-located data/results layout. The full driver uses separate data/results roots and saves its exact evaluator command.
+
+MambaMOT is not mandatory and has no placeholder result: no verified public implementation was acquired. Detector performance, learned motion training, and Jetson tracking timing remain separate experiments.

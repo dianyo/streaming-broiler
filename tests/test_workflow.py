@@ -1,4 +1,5 @@
 import copy
+import csv
 import importlib.util
 import tempfile
 import unittest
@@ -14,10 +15,41 @@ from poultry.deployment.power import integrate
 from poultry.evaluation.analysis import boundary_counts
 from poultry.evaluation.inference import evaluate_model, load_checkpoint
 from poultry.evaluation.report import report
+from poultry.experiments import plan_experiments
+from poultry.models.temporal import build_model
 from poultry.training.train import loss_sum, train
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_validation_report_labels_support_as_validation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = synthetic_cache(root)
+            schema = read_json(cache / "label_schema.json")
+            model = build_model(load_config("configs/models/frame.json")["model"], 8,
+                                len(schema["actions"]))
+            evaluated = evaluate_model(model, cache, "val", output=root / "validation")
+            table = report(root / "validation", root / "tables", split="val")
+            self.assertEqual(table[0]["evaluation_split"], "val")
+            with (root / "tables" / "table5_per_class.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertTrue(all(row["evaluation_split"] == "val" for row in rows))
+            self.assertNotIn("test_frames", rows[0])
+            self.assertEqual(sum(int(row["evaluation_frames"]) for row in rows),
+                             sum(evaluated["metrics"]["per_class_support"]))
+
+    def test_pilot_plan_keeps_test_split_untouched(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = plan_experiments(
+                "configs/experiments/pilot.json", "unused_features", temporary
+            )
+            evaluations = [command for command in plan["commands"] if "evaluate" in command]
+            self.assertEqual(len(evaluations), 3)
+            for command in evaluations:
+                self.assertEqual(command[command.index("--split") + 1], "val")
+            training = [command for command in plan["commands"] if "train" in command]
+            self.assertEqual(len(training), 3)
+
     def test_training_resume_and_cache_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
