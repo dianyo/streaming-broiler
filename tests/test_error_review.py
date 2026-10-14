@@ -194,6 +194,27 @@ class ErrorReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bounded"):
                 review.select_cases(data, per_category=3)
 
+    def test_explicit_variant_comparison_is_not_hard_coded_to_five_families(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run, features, _, _, _ = self.fixture(root)
+            comparisons = []
+            for name, family in (("matched_tcn", "tcn"), ("matched_transformer", "transformer")):
+                base = run / "main" / family / "seed0"
+                comparisons.append({
+                    "name": name,
+                    "family": family,
+                    "seed": 0,
+                    "evaluation": str(base / "stream" / "evaluation"),
+                    "checkpoint": str(base / "fit" / "best.pt"),
+                })
+            data = review.collect(None, features, comparisons=comparisons, split="test")
+            self.assertEqual(data["model_order"], ["matched_tcn", "matched_transformer"])
+            cases, _ = review.select_cases(data, per_category=1)
+            self.assertTrue(cases)
+            sequence = next(iter(data["sequences"].values()))
+            self.assertEqual(sequence["predicted"].shape[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

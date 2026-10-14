@@ -27,7 +27,7 @@ CATEGORIES = {
     "invalid_partial_crop": "Invalid crop or box touching the image edge, with nearby labelled errors; truncation/visibility cause requires manual verification.",
     "out_of_sight": "Incorrect prediction during a labelled Out_of_sight interval.",
     "crowded_background": "High cross-model disagreement error window for manual crowding assessment; crowding is not automatically established.",
-    "label_ambiguity": "Shared wrong prediction from at least three models for manual label/visual ambiguity assessment; annotation error is not automatically established.",
+    "label_ambiguity": "A strict majority of compared models share the same wrong prediction; annotation error is not automatically established.",
 }
 MANUAL = {"inactive_resting", "invalid_partial_crop", "crowded_background", "label_ambiguity"}
 
@@ -39,9 +39,18 @@ def safe_path(root, relative):
     return Path(root) / relative
 
 
-def collect(root, features):
-    """Require aligned complete main-test predictions; never use test to select a model."""
-    root, features = Path(root).resolve(), Path(features).resolve()
+def collect(root, features, comparisons=None, split="test"):
+    """Load aligned predictions for either the frozen main run or explicit variants.
+
+    The legacy path remains deliberately strict: it accepts only the five verified
+    main-test evaluations from a frozen research run.  Explicit comparisons are
+    intended for validation-set architecture/interval investigations and provide
+    their evaluation/checkpoint paths directly.
+    """
+    if split not in {"val", "test"}:
+        raise ValueError("Qualitative review split must be val or test")
+    root = Path(root).resolve() if root is not None else None
+    features = Path(features).resolve()
     manifest = load_manifest(features)
     schema = read_json(features / "label_schema.json")
     contract_hash = verify_feature_contract(features, manifest)
@@ -49,7 +58,7 @@ def collect(root, features):
     if manifest["split_definition"]["protocol"] != "official" and not fixture:
         raise ValueError("Primary error review requires the frozen official split")
     research_hash = None
-    if (root / "research_manifest.json").exists():
+    if comparisons is None and root is not None and (root / "research_manifest.json").exists():
         from poultry.experiments import _validate_contract, verified_tasks
         plan = read_json(root / "research_manifest.json")
         _validate_contract(plan, verify_content=True)
@@ -60,7 +69,7 @@ def collect(root, features):
         if len(main) < 15 or any(t["id"] not in verified for t in main):
             raise ValueError("Complete all frozen main-test seeds before posthoc error review")
         research_hash = plan["contract_hash"]
-    elif not fixture:
+    elif comparisons is None and not fixture:
         raise ValueError("Real error review requires a frozen research manifest and verified evaluations")
     counts = np.zeros(len(schema["actions"]), dtype=np.int64)
     for row in manifest["sequences"]:
@@ -69,53 +78,80 @@ def collect(root, features):
                 raise ValueError("Corrupt training labels during rarity accounting")
             labels = load_sequence(features, row)["labels"]
             counts += np.bincount(labels[labels != IGNORE], minlength=len(counts))
-    test_rows = {r["sequence_id"]: r for r in manifest["sequences"] if r["split"] == "test"}
-    if not test_rows:
-        raise ValueError("No test sequences available for review")
+    source_rows = {r["sequence_id"]: r for r in manifest["sequences"] if r["split"] == split}
+    if not source_rows:
+        raise ValueError(f"No {split} sequences available for review")
     evaluations, prediction_rows, source_files = {}, {}, {}
     split_hash = fingerprint(manifest["split_definition"])
-    for family in FAMILIES:
-        path = root / "main" / family / "seed0" / "stream" / "evaluation"
+    if comparisons is None:
+        if root is None:
+            raise ValueError("Legacy review requires --root")
+        if split != "test":
+            raise ValueError("Legacy frozen-run review is test-only")
+        entries = [
+            {
+                "name": family,
+                "family": family,
+                "seed": 0,
+                "evaluation": root / "main" / family / "seed0" / "stream" / "evaluation",
+                "checkpoint": root / "main" / family / "seed0" / "fit" / "best.pt",
+            }
+            for family in FAMILIES
+        ]
+    else:
+        entries = list(comparisons)
+        if not 2 <= len(entries) <= 12:
+            raise ValueError("Explicit qualitative comparisons require 2-12 model variants")
+    model_order = []
+    for entry in entries:
+        name = str(entry.get("name", "")).strip()
+        if not name or name in evaluations:
+            raise ValueError("Comparison model names must be nonempty and unique")
+        path = Path(entry["evaluation"]).resolve()
+        checkpoint = Path(entry["checkpoint"]).resolve()
         value = read_json(path / "evaluation.json")
-        if (value["split"] != "test" or value["feature_contract_hash"] != contract_hash
+        if (value["split"] != split or value["feature_contract_hash"] != contract_hash
                 or value["split_hash"] != split_hash or value["label_schema"] != schema
-                or value["training_config"]["seed"] != 0 or value["model"]["family"] != family
                 or value["protocol"].get("mode") != "stream"
                 or value.get("oracle_occlusion_reset_seconds") is not None):
-            raise ValueError("Main predictions changed split/features/schema/seed/stream protocol")
+            raise ValueError("Compared predictions changed split/features/schema/stream protocol")
+        if entry.get("seed") is not None and value["training_config"]["seed"] != entry["seed"]:
+            raise ValueError(f"Comparison seed mismatch: {name}")
+        if entry.get("family") is not None and value["model"]["family"] != entry["family"]:
+            raise ValueError(f"Comparison family mismatch: {name}")
         ids = [r["sequence_id"] for r in value["sequences"]]
-        if len(ids) != len(set(ids)) or set(ids) != set(test_rows):
-            raise ValueError("Main evaluation omitted or duplicated test sequences")
+        if len(ids) != len(set(ids)) or set(ids) != set(source_rows):
+            raise ValueError(f"Comparison omitted or duplicated {split} sequences: {name}")
         saved_counts = value.get("training_frame_counts")
         if saved_counts is not None and not np.array_equal(saved_counts, counts):
             raise ValueError("Model training counts differ from verified TRAIN label counts")
-        evaluations[family] = path
-        prediction_rows[family] = {r["sequence_id"]: r for r in value["sequences"]}
-        checkpoint = root / "main" / family / "seed0" / "fit" / "best.pt"
+        evaluations[name] = path
+        prediction_rows[name] = {r["sequence_id"]: r for r in value["sequences"]}
         source_files[str(path / "evaluation.json")] = digest(path / "evaluation.json")
         source_files[str(checkpoint)] = digest(checkpoint)
+        model_order.append(name)
     sequences = {}
-    for sid, row in sorted(test_rows.items()):
+    for sid, row in sorted(source_rows.items()):
         if digest(safe_path(features, row["sequence_file"])) != row["sequence_sha256"]:
-            raise ValueError(f"Corrupt source test annotations: {sid}")
+            raise ValueError(f"Corrupt source {split} annotations: {sid}")
         original = load_sequence(features, row)
         predicted, probabilities, prediction_sources = [], [], {}
-        for family in FAMILIES:
-            prediction_row = prediction_rows[family][sid]
+        for name in model_order:
+            prediction_row = prediction_rows[name][sid]
             if any(prediction_row.get(key) != row[key] for key in row):
                 raise ValueError("Prediction row changed source annotation metadata")
-            path = safe_path(evaluations[family], prediction_row["prediction_file"])
+            path = safe_path(evaluations[name], prediction_row["prediction_file"])
             with np.load(path, allow_pickle=False) as file:
                 arrays = {key: file[key] for key in file.files}
             for key in ("labels", "frame_indices", "timestamps", "crop_valid"):
                 if not np.array_equal(arrays[key], original[key]):
-                    raise ValueError(f"Cross-model/source frame alignment differs: {family}/{sid}/{key}")
+                    raise ValueError(f"Cross-model/source frame alignment differs: {name}/{sid}/{key}")
             p, probability = arrays["predicted"], arrays["probabilities"]
             if (len(p) != row["num_frames"] or probability.shape != (len(p), len(counts))
                     or not np.isfinite(probability).all()
                     or not np.allclose(probability.sum(-1), 1, atol=1e-4)
                     or not np.array_equal(p, probability.argmax(-1))):
-                raise ValueError(f"Invalid saved predictions: {family}/{sid}")
+                raise ValueError(f"Invalid saved predictions: {name}/{sid}")
             predicted.append(p)
             probabilities.append(probability)
             prediction_sources[str(path)] = digest(path)
@@ -125,7 +161,8 @@ def collect(root, features):
     return {"root": root, "features": features, "manifest": manifest, "schema": schema,
             "feature_contract_hash": contract_hash, "split_hash": split_hash,
             "research_contract_hash": research_hash, "train_counts": counts,
-            "sequences": sequences, "source_files_sha256": source_files, "fixture": fixture}
+            "sequences": sequences, "source_files_sha256": source_files, "fixture": fixture,
+            "model_order": model_order, "split": split}
 
 
 def window(anchor, length, fps, seconds):
@@ -166,7 +203,9 @@ def select_cases(data, per_category=2, window_seconds=12, rare_threshold=1000):
                 "start_index": start, "stop_index": stop, "observed": observed,
                 "window_errors": int(error_models[start:stop].sum()),
                 "window_supervised_frames": supervised,
-                "window_error_fraction": float(error_models[start:stop].sum() / max(5 * supervised, 1)),
+                "window_error_fraction": float(
+                    error_models[start:stop].sum() / max(len(data["model_order"]) * supervised, 1)
+                ),
                 "anchor_models_in_error": int(error_models[anchor]),
                 "anchor_distinct_predictions": int(disagreement[anchor] + 1)})
 
@@ -210,10 +249,14 @@ def select_cases(data, per_category=2, window_seconds=12, rare_threshold=1000):
                        "box_touches_frame_edge": bool(touching[index]), "truncation_confirmed": False})
         candidate("crowded_background", np.flatnonzero((error_models > 0) & (disagreement > 0)),
                   {"selection_proxy": "cross-model prediction disagreement", "crowding_confirmed": False})
-        consensus_wrong = np.array([max(np.bincount(p[:, i], minlength=len(names))) >= 3
-                                    and error_models[i] >= 3 for i in range(len(y))])
+        majority = len(data["model_order"]) // 2 + 1
+        consensus_wrong = np.array([
+            max(np.bincount(p[:, i], minlength=len(names))) >= majority
+            and error_models[i] >= majority
+            for i in range(len(y))
+        ])
         candidate("label_ambiguity", np.flatnonzero(consensus_wrong),
-                  {"selection_proxy": "at least three models share an incorrect prediction",
+                  {"selection_proxy": f"at least {majority} compared models share an incorrect prediction",
                    "label_ambiguity_confirmed": False})
     categories, cases, by_window = {}, [], {}
     for category, criterion in CATEGORIES.items():
@@ -340,7 +383,7 @@ def make_contact_sheets(sequence, indices, frames, schema, frame_base, directory
     return descriptors
 
 
-def timeline(sequence, start, stop, schema, output, title):
+def timeline(sequence, start, stop, schema, output, title, model_order=FAMILIES):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -355,13 +398,13 @@ def timeline(sequence, start, stop, schema, output, title):
               cmap=cmap, vmin=-.5, vmax=len(names) - .5)
     for i in np.flatnonzero(y == IGNORE):
         ax.axvspan(i - .5, i + .5, color="#cccccc", alpha=.35, hatch="//", linewidth=0)
-    for model in range(5):
+    for model in range(len(model_order)):
         error = (p[model, start:stop] != y) & (y != IGNORE)
         ax.scatter(np.flatnonzero(error), np.full(error.sum(), model + 1),
                    marker=".", color="black", s=9)
     ticks = np.unique(np.linspace(0, stop - start - 1, min(7, stop - start), dtype=int))
     ax.set_xticks(ticks, [f"{arrays['timestamps'][start + i]:.2f}" for i in ticks])
-    ax.set_yticks(range(6), ["Ground truth", *FAMILIES])
+    ax.set_yticks(range(len(model_order) + 1), ["Ground truth", *model_order])
     ax.set_xlabel("Annotation timestamp (s); black dots indicate labelled prediction errors; hatched spans are masked")
     ax.set_title(title)
     present = sorted(set(values.ravel()) - {IGNORE})
@@ -372,12 +415,13 @@ def timeline(sequence, start, stop, schema, output, title):
     plt.close(fig)
 
 
-def review(root, features, raw_root, output, per_category=2, window_seconds=12):
+def review(root, features, raw_root, output, per_category=2, window_seconds=12,
+           comparisons=None, split="test"):
     from PIL import Image, ImageDraw
     output = Path(output).resolve()
     if output.exists() and any(output.iterdir()):
         raise FileExistsError("Use a fresh review output to preserve existing inspection artifacts")
-    data = collect(root, features)
+    data = collect(root, features, comparisons=comparisons, split=split)
     cases, categories = select_cases(data, per_category, window_seconds)
     raw_root = Path(raw_root).resolve()
     by_video = defaultdict(set)
@@ -415,20 +459,22 @@ def review(root, features, raw_root, output, per_category=2, window_seconds=12):
         case["frames"] = make_contact_sheets(sequence, selected[case["case_id"]],
             decoded[case["video_file"]], data["schema"], frame_base, directory)
         timeline(sequence, start, stop, data["schema"], directory / "aligned_timeline.png",
-                 f"{case['case_id']} / {case['sequence_id']} / {', '.join(case['categories'])}")
+                 f"{case['case_id']} / {case['sequence_id']} / {', '.join(case['categories'])}",
+                 data["model_order"])
         arrays = sequence["arrays"]
         np.savez_compressed(directory / "aligned_predictions.npz", labels=arrays["labels"][start:stop],
             predicted=sequence["predicted"][:, start:stop], probabilities=sequence["probabilities"][:, start:stop],
             frame_indices=arrays["frame_indices"][start:stop], timestamps=arrays["timestamps"][start:stop],
             crop_valid=arrays["crop_valid"][start:stop], bboxes=arrays["bboxes"][start:stop],
-            family_order=np.asarray(FAMILIES))
+            family_order=np.asarray(data["model_order"]), model_order=np.asarray(data["model_order"]))
         images = [Image.open(directory / name).convert("RGB") for name in
                   ("full_frame_context.png", "crop_contact_sheet.png", "aligned_timeline.png")]
         width = max(im.width for im in images)
         resized = [im.resize((width, round(im.height * width / im.width))) for im in images]
         sheet = Image.new("RGB", (width, sum(im.height for im in resized) + 45), "white")
         ImageDraw.Draw(sheet).text((10, 10),
-            "POSTHOC QUALITATIVE REVIEW / manual causal verification pending / seed 0, all five families", fill="black")
+            f"POSTHOC QUALITATIVE REVIEW / manual verification pending / {split} split / "
+            f"{len(data['model_order'])} variants", fill="black")
         top = 45
         for image in resized:
             sheet.paste(image, (0, top)); top += image.height
@@ -445,7 +491,9 @@ def review(root, features, raw_root, output, per_category=2, window_seconds=12):
         "does_not_select_models_or_tune_protocol": True, "feature_contract_hash": data["feature_contract_hash"],
         "split_hash": data["split_hash"], "research_contract_hash": data["research_contract_hash"],
         "dataset_version": data["manifest"]["dataset_version"], "fixture_warning": "Synthetic test fixture, not research evidence" if data["fixture"] else None,
-        "raw_root": str(raw_root), "features": str(data["features"]), "family_order": list(FAMILIES), "seed": 0,
+        "raw_root": str(raw_root), "features": str(data["features"]),
+        "family_order": list(data["model_order"]), "model_order": list(data["model_order"]),
+        "split": split,
         "selection": {"deterministic": True, "cases_per_category": per_category,
             "window_seconds": window_seconds, "max_contact_frames_per_case": 6,
             "short_behavior_seconds": 2, "long_behavior_seconds": 30, "rare_threshold_train_frames": 1000,
@@ -464,15 +512,28 @@ def review(root, features, raw_root, output, per_category=2, window_seconds=12):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", required=True)
+    parser.add_argument("--root")
+    parser.add_argument(
+        "--comparison",
+        help="JSON with split and models [{name, family, seed, evaluation, checkpoint}]",
+    )
+    parser.add_argument("--split", choices=("val", "test"), default="test")
     parser.add_argument("--features", required=True)
     parser.add_argument("--raw-root", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--cases-per-category", type=int, default=2, choices=(1, 2))
     parser.add_argument("--window-seconds", type=float, default=12)
     args = parser.parse_args()
+    comparisons = None
+    split = args.split
+    if args.comparison:
+        specification = read_json(args.comparison)
+        comparisons = specification["models"]
+        split = specification.get("split", split)
+    elif not args.root:
+        parser.error("--root is required unless --comparison is supplied")
     result = review(args.root, args.features, args.raw_root, args.output,
-                    args.cases_per_category, args.window_seconds)
+                    args.cases_per_category, args.window_seconds, comparisons, split)
     print({"cases": len(result["cases"]), "categories": {k: v["status"] for k, v in result["categories"].items()},
            "manifest": str(Path(args.output).resolve() / "review_manifest.json"), "manual_review": "pending"})
 
