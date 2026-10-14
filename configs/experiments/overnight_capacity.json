@@ -1,0 +1,38 @@
+{
+  "kind": "train",
+  "purpose": "Validation-only current-vs-deep controls, matched depth comparison and recurrent-state ablation",
+  "models": {
+    "tcn_current": "configs/models/tcn.json",
+    "transformer_current": "configs/models/transformer.json",
+    "mamba2_current": "configs/models/mamba2_cuda.json",
+    "gated_delta_current": "configs/models/gated_delta_cuda.json",
+    "tcn_depth8_matched": "configs/models/overnight/tcn_depth8_matched.json",
+    "transformer_depth8_matched": "configs/models/overnight/transformer_depth8_matched.json",
+    "mamba2_depth8_state_small": "configs/models/overnight/mamba2_depth8_state_small.json",
+    "mamba2_depth8_state_medium": "configs/models/overnight/mamba2_depth8_state_medium.json",
+    "mamba2_depth8_state_large": "configs/models/overnight/mamba2_depth8_state_large.json",
+    "gated_delta_depth8_state_small": "configs/models/overnight/gated_delta_depth8_state_small.json",
+    "gated_delta_depth8_state_medium": "configs/models/overnight/gated_delta_depth8_state_medium.json",
+    "gated_delta_depth8_state_large": "configs/models/overnight/gated_delta_depth8_state_large.json"
+  },
+  "seeds": [0, 1, 2],
+  "evaluation_split": "val",
+  "training": {
+    "amp": true,
+    "batch_size": 16,
+    "epochs": 50,
+    "patience": 10,
+    "validation_chunk_size": 256
+  },
+  "interval_sweep": {
+    "strides": [2, 3],
+    "seeds": [0],
+    "models": {
+      "tcn_depth8_matched": "configs/models/overnight/tcn_depth8_matched.json",
+      "transformer_depth8_matched": "configs/models/overnight/transformer_depth8_matched.json",
+      "mamba2_depth8_state_medium": "configs/models/overnight/mamba2_depth8_state_medium.json",
+      "gated_delta_depth8_state_medium": "configs/models/overnight/gated_delta_depth8_state_medium.json"
+    }
+  },
+  "benchmark": false
+}

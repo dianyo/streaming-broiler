@@ -1,0 +1,10 @@
+{
+  "extends": "../gated_delta_cuda.json",
+  "model": {
+    "hidden_dim": 76,
+    "layers": 8,
+    "heads": 8,
+    "head_dim": 16,
+    "value_expand": 2
+  }
+}

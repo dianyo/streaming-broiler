@@ -1,0 +1,7 @@
+{
+  "extends": "../transformer.json",
+  "model": {
+    "hidden_dim": 112,
+    "layers": 8
+  }
+}

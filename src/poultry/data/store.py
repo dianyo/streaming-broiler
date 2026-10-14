@@ -25,10 +25,25 @@ def load_sequence(root, row, features=False):
         arrays["features"] = np.load(
             Path(root) / row["feature_file"], mmap_mode="r", allow_pickle=False
         )
+    stride = row.get("temporal_stride", 1)
+    offset = row.get("temporal_offset", 0)
+    if (
+        isinstance(stride, bool)
+        or not isinstance(stride, int)
+        or stride < 1
+        or isinstance(offset, bool)
+        or not isinstance(offset, int)
+        or not 0 <= offset < stride
+    ):
+        raise ValueError(f"Invalid temporal view in {row['sequence_id']}")
+    if stride > 1:
+        arrays = {name: values[offset::stride] for name, values in arrays.items()}
     n = len(arrays["labels"])
     for name in ("frame_indices", "timestamps", "posture_labels", "crop_valid"):
         if len(arrays[name]) != n:
             raise ValueError(f"Misaligned {name} in {row['sequence_id']}")
+    if n != row["num_frames"]:
+        raise ValueError(f"Manifest length mismatch in {row['sequence_id']}")
     if n == 0 or np.any(np.diff(arrays["timestamps"]) <= 0):
         raise ValueError(f"Empty or unordered sequence: {row['sequence_id']}")
     if features and (len(arrays["features"]) != n or not np.isfinite(arrays["features"]).all()):

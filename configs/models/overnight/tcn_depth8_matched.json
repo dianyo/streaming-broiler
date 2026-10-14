@@ -1,0 +1,7 @@
+{
+  "extends": "../tcn.json",
+  "model": {
+    "hidden_dim": 158,
+    "layers": 8
+  }
+}

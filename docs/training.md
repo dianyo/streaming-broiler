@@ -95,3 +95,47 @@ Fresh training refuses an existing nonempty run directory. Choose another direct
 For explicit `all`, `--output-root runs/manual/trial2` creates one subdirectory per model. Optional `--epochs`, `--patience` and `--device` override those settings. On resume, omitted epoch/patience flags retain the existing budget. A small CPU fixture can use `--model frame --features FIXTURE --batch-size 2 --epochs 2 --patience 0 --device cpu`.
 
 Child errors and tracebacks are retained in the console/log, and the entrypoint returns the child's failure status. Inspect `train.log` before retrying a failed run.
+
+## Overnight depth and recurrent-state sweep
+
+The validation-only overnight sweep compares the current temporal configurations with eight-layer models near a shared 870k-parameter budget. It also varies Mamba-2 state dimension and Gated DeltaNet head geometry at roughly fixed model capacity. The core sweep uses batch size 16, seeds 0/1/2, 50 epochs and early-stopping patience 10. A seed-0 interval ablation adds stride-2 and stride-3 phase views for the four matched models, for 44 training runs in total:
+
+```bash
+nohup scripts/run_overnight_sweep.sh \
+  > artifacts/overnight_capacity.nohup.log 2>&1 &
+echo $!
+```
+
+Preview all configurations and parameter/state sizes without creating files or requiring a GPU:
+
+```bash
+scripts/run_overnight_sweep.sh --dry-run
+```
+
+Follow the launcher and inspect the continuously updated summary:
+
+```bash
+tail -f artifacts/overnight_capacity.nohup.log
+column -s, -t < runs/overnight_capacity/summary.csv | less -S
+```
+
+The launcher verifies the feature cache and optimized recurrent kernels before training. Each run has its own `train.log`, resolved config, checkpoints and TensorBoard directory. Repeating the same command skips completed runs and resumes an interrupted run from `last.pt`. A recurrent shape that fails kernel parity is skipped. Other failed independent configurations are also recorded while the launcher continues; `sweep_status.json` gives the final status.
+
+Use a fresh output path when changing any sweep argument. For a one-seed trial:
+
+```bash
+scripts/run_overnight_sweep.sh --seeds 0 \
+  --output runs/overnight_capacity_seed0
+```
+
+This sweep never computes test metrics: model fitting uses the training split and checkpoint selection uses validation only. Because its default batch size is 16, compare depth-8 results with the `*_current` controls in the same sweep rather than the earlier batch-128 checkpoints.
+
+The interval views implement the phases explicitly: stride 2 trains on `(x1,x3,x5,...)` and `(x2,x4,x6,...)`; stride 3 trains on all three offsets `(x1,x4,x7,...)`, `(x2,x5,x8,...)`, and `(x3,x6,x9,...)`. They reference the original feature files without copying them. Batch size is multiplied by the stride and `chunk_steps` is divided by the stride, keeping optimizer updates and the TBPTT horizon in seconds approximately aligned with the 5 FPS control. The default interval stage is exploratory seed 0; rerun it with all seeds in a fresh output only after choosing which interval warrants confirmation:
+
+```bash
+scripts/run_overnight_sweep.sh --interval-seeds 0 1 2 \
+  --stages interval \
+  --output runs/overnight_capacity_all_interval_seeds
+```
+
+Pooling all offsets preserves every labelled observation while testing a larger time gap inside each state stream. It does not reduce the total observations processed. A deployment that emits at the original 5 FPS would maintain one state per phase; a true lower-compute 2.5/1.67 FPS experiment would predeclare and evaluate one offset instead.

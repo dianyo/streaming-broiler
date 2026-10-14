@@ -1,0 +1,8 @@
+{
+  "extends": "../mamba2_cuda.json",
+  "model": {
+    "hidden_dim": 96,
+    "layers": 8,
+    "state_dim": 32
+  }
+}
