@@ -1,0 +1,5 @@
+{
+  "extends": "dinov2.json",
+  "compute_dtype": "float32",
+  "allow_tf32": false
+}

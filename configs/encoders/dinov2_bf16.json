@@ -1,0 +1,4 @@
+{
+  "extends": "dinov2.json",
+  "compute_dtype": "bfloat16"
+}

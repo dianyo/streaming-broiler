@@ -3,10 +3,11 @@
   "native_fps": 25,
   "sample_fps": 5,
   "frame_index_base": 0,
+  "out_of_video_policy": "drop",
   "min_sequence_seconds": 2,
   "min_crop_area": 0.00001,
   "crop_margin": 0.2,
   "invalid_crop_policy": "mask_visible_labels",
-  "split": {"protocol": "official", "seed": 2026, "fractions": [0.76, 0.12, 0.12], "exclude_setup1_age_le": 22},
+  "split": {"protocol": "official", "seed": 2026, "fractions": [0.76, 0.12, 0.12], "exclude_setup1_age_le": 22, "exclude_iaa_holdout": true},
   "label_config": "configs/labels.json"
 }

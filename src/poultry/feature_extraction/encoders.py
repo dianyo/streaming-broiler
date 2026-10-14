@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,24 @@ from torch import nn
 from torch.nn import functional as F
 
 from poultry.common import digest, fingerprint
+
+
+@contextmanager
+def encoder_precision(allow_tf32=None):
+    """Scope the explicitly fingerprinted encoder math policy without changing head math."""
+    if allow_tf32 is None:
+        yield
+        return
+    if not isinstance(allow_tf32, bool):
+        raise ValueError("encoder allow_tf32 must be a boolean")
+    matmul, convolution = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+        torch.backends.cudnn.allow_tf32 = allow_tf32
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = matmul
+        torch.backends.cudnn.allow_tf32 = convolution
 
 
 class FrozenEncoder(nn.Module):
@@ -21,6 +40,15 @@ class FrozenEncoder(nn.Module):
                 f"Encoder weights must exist locally: {weights}. Use the remote download helper."
             )
         self.config = config
+        if "allow_tf32" in config and not isinstance(config["allow_tf32"], bool):
+            raise ValueError("encoder allow_tf32 must be a boolean")
+        compute_dtype = config.get("compute_dtype", "float32")
+        if compute_dtype not in {"float32", "bfloat16"}:
+            raise ValueError("encoder compute_dtype must be float32 or bfloat16")
+        if compute_dtype == "bfloat16" and (
+            torch.device(device).type != "cuda" or not torch.cuda.is_bf16_supported()
+        ):
+            raise RuntimeError("bfloat16 encoder extraction requires a supported CUDA device")
         backend = config["backend"]
         if backend == "timm":
             import timm
@@ -91,15 +119,19 @@ class FrozenEncoder(nn.Module):
             )
             batch.append(image)
         images = (torch.cat(batch) - self.mean) / self.std
-        if self.config["backend"] == "timm":
-            features = self.model(images)
-        else:
-            result = self.model(pixel_values=images)
-            features = (
-                result.pooler_output
-                if getattr(result, "pooler_output", None) is not None
-                else result.last_hidden_state[:, 0]
-            )
+        with encoder_precision(self.config.get("allow_tf32")), torch.autocast(
+            self.device.type, dtype=torch.bfloat16,
+            enabled=self.config.get("compute_dtype", "float32") == "bfloat16",
+        ):
+            if self.config["backend"] == "timm":
+                features = self.model(images)
+            else:
+                result = self.model(pixel_values=images)
+                features = (
+                    result.pooler_output
+                    if getattr(result, "pooler_output", None) is not None
+                    else result.last_hidden_state[:, 0]
+                )
         if features.ndim != 2 or features.shape[1] != self.config["feature_dim"]:
             raise ValueError(
                 f"Encoder output {tuple(features.shape)} disagrees with configured feature_dim"

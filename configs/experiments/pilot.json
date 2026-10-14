@@ -1,0 +1,14 @@
+{
+  "kind": "train",
+  "models": {
+    "frame": "configs/models/frame.json",
+    "tcn": "configs/models/tcn.json",
+    "transformer": "configs/models/transformer.json"
+  },
+  "seeds": [0],
+  "evaluation_split": "val",
+  "sample_fps": 5,
+  "training": {"epochs": 10, "patience": 3, "warmup_epochs": 1},
+  "stream_lengths": [100, 1000],
+  "benchmark": false
+}
