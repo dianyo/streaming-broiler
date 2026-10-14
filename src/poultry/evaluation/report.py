@@ -12,17 +12,33 @@ import numpy as np
 from poultry.common import read_json, write_json
 
 
-def csv_table(path, rows):
+def csv_table(path, rows, fieldnames=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not rows:
+    keys = list(dict.fromkeys([*(fieldnames or ()), *(key for row in rows for key in row)]))
+    if not keys:
         path.write_text("")
         return
-    keys = list(dict.fromkeys(key for row in rows for key in row))
     with path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=keys)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def _variant_identity(row):
+    return row["model"], row["parameters"], row["model_config"]
+
+
+def _variant_label(identity):
+    family, parameters, config = identity
+    config = json.loads(config)
+    details = ", ".join(f"{key}={value}" for key, value in sorted(config.items())
+                        if key != "family")
+    return f"{family} ({parameters:,} params; {details})"
+
+
+def _protocol_label(protocol):
+    return ", ".join(f"{key}={value}" for key, value in json.loads(protocol).items())
 
 
 def report(root, output, plots=False, split="test"):
@@ -34,6 +50,7 @@ def report(root, output, plots=False, split="test"):
         and not list(root.rglob("benchmark.json"))
         and not list(root.rglob("live_profile.json"))
         and not list(root.rglob("dataset_statistics.json"))
+        and not list(root.rglob("comparison.json"))
     ):
         raise ValueError(f"No evaluations, measurements or dataset audit under {root}")
     contracts = {(value["feature_contract_hash"], value["split_hash"]) for _, value in evaluations}
@@ -80,6 +97,7 @@ def report(root, output, plots=False, split="test"):
             raise ValueError(f"Duplicate seed results for {family}/{protocol}; narrow --root")
         row = {
             "model": family,
+            "evaluation_split": split,
             "dataset_version": members[0][1].get("dataset_version"),
             "sample_fps": members[0][1]["sample_fps"],
             "parameters": params,
@@ -96,7 +114,11 @@ def report(root, output, plots=False, split="test"):
             row[name + "_std"] = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
         table.append(row)
     output.mkdir(parents=True, exist_ok=True)
-    csv_table(output / "table2_quality.csv", table)
+    quality_fields = ("model", "evaluation_split", "dataset_version", "sample_fps", "parameters",
+                      "protocol", "training_controls", "model_config",
+                      "oracle_occlusion_reset_seconds", "seeds", "seed_ids")
+    quality_fields += tuple(name + suffix for name in metric_names for suffix in ("_mean", "_std"))
+    csv_table(output / "table2_quality.csv", table, quality_fields)
     per_class = []
     for group, members in grouped.items():
         for i, name in enumerate(members[0][1]["label_schema"]["actions"]):
@@ -106,13 +128,20 @@ def report(root, output, plots=False, split="test"):
                     "model": group[0],
                     "parameters": group[1],
                     "protocol": group[2],
+                    "training_controls": group[3],
+                    "oracle_occlusion_reset_seconds": group[4],
+                    "model_config": group[5],
                     "class": name,
+                    "evaluation_split": split,
                     "f1_mean": float(np.mean(values)),
                     "f1_std": float(np.std(values, ddof=1)) if len(values) > 1 else 0,
-                    "test_frames": members[0][1]["metrics"]["per_class_support"][i],
+                    "evaluation_frames": members[0][1]["metrics"]["per_class_support"][i],
                 }
             )
-    csv_table(output / "table5_per_class.csv", per_class)
+    csv_table(output / "table5_per_class.csv", per_class,
+              ("model", "parameters", "protocol", "training_controls", "model_config",
+               "oracle_occlusion_reset_seconds", "class", "evaluation_split", "f1_mean",
+               "f1_std", "evaluation_frames"))
     efficiency = []
     for path in sorted(root.rglob("benchmark.json")):
         result = read_json(path)
@@ -121,6 +150,7 @@ def report(root, output, plots=False, split="test"):
                 {
                     "model": row["model"]["family"],
                     "parameters": row["model"]["parameters"],
+                    "model_config": json.dumps(row["model"].get("config", {}), sort_keys=True),
                     "stream_length": row["stream_length"],
                     "state_bytes": row["state_bytes"],
                     "mean_latency_ms": row["mean_latency_ms"],
@@ -137,7 +167,11 @@ def report(root, output, plots=False, split="test"):
                     "source": str(path),
                 }
             )
-    csv_table(output / "table3_streaming.csv", efficiency)
+    efficiency_fields = ("model", "parameters", "model_config", "stream_length", "state_bytes", "mean_latency_ms",
+                         "p50_latency_ms", "p95_latency_ms", "fps", "peak_gpu_bytes",
+                         "peak_rss_bytes", "power_watts", "energy_joules_per_frame", "scope",
+                         "hardware", "protocol", "source")
+    csv_table(output / "table3_streaming.csv", efficiency, efficiency_fields)
     device_rows = [row for row in efficiency if row["hardware"] == "jetson-orin-nano"]
     for path in sorted(root.rglob("live_profile.json")):
         live = read_json(path)
@@ -146,6 +180,7 @@ def report(root, output, plots=False, split="test"):
                 {
                     "model": live["model"]["family"],
                     "parameters": live["model"]["parameters"],
+                    "model_config": json.dumps(live["model"].get("config", {}), sort_keys=True),
                     "scope": live["scope"],
                     "hardware": live["hardware_label"],
                     "mean_latency_ms": live["full_mean_ms_per_bird_observation"],
@@ -163,6 +198,7 @@ def report(root, output, plots=False, split="test"):
     csv_table(
         output / "table4_device.csv",
         device_rows,
+        (*efficiency_fields, "sampled_video_frames_per_second", "latency_unit"),
     )
     dataset_rows = []
     for path in sorted(root.rglob("dataset_statistics.json")):
@@ -177,13 +213,25 @@ def report(root, output, plots=False, split="test"):
                     "source": str(path),
                 }
             )
-    csv_table(output / "table1_dataset.csv", dataset_rows)
+    csv_table(output / "table1_dataset.csv", dataset_rows,
+              ("class", "frames", "segments", "mean_duration_seconds", "source"))
+    comparisons = []
+    comparison_fields = ("source", "tolerance", "passes", "acceptance_rule",
+                         "decision_equivalent", "n_changed_decisions", "label_agreement",
+                         "max_ref_margin_among_changes", "matched_sequences",
+                         "reference_sequences")
+    for path in sorted(root.rglob("comparison.json")):
+        value = read_json(path)
+        comparisons.append({"source": str(path),
+                            **{key: value.get(key) for key in comparison_fields if key != "source"}})
+    csv_table(output / "table6_prediction_comparison.csv", comparisons, comparison_fields)
     write_json(
         output / "report_manifest.json",
         {
             "evaluations": [str(p) for p, _ in evaluations],
             "quality_rows": table,
             "efficiency_rows": efficiency,
+            "comparison_rows": comparisons,
             "split": split,
             "contracts": [list(c) for c in contracts],
             "unmeasured_values": "null/empty; no synthetic results are reported as real dataset or device measurements",
@@ -205,9 +253,16 @@ def plot_reports(output, quality, efficiency, evaluations, root):
         if not rows:
             continue
         fig, ax = plt.subplots(figsize=(7, 4))
-        for family in sorted(set(r["model"] for r in rows)):
+        groups = defaultdict(list)
+        for row in rows:
+            protocol = json.loads(row["protocol"])
+            options = json.dumps({k: v for k, v in protocol.items()
+                                  if k not in ("seconds", "steps")}, sort_keys=True)
+            groups[(_variant_identity(row), row["training_controls"],
+                    row["oracle_occlusion_reset_seconds"], row["sample_fps"], options)].append(row)
+        for (variant, controls, oracle_reset, sample_fps, options), group_rows in groups.items():
             members = sorted(
-                (r for r in rows if r["model"] == family),
+                group_rows,
                 key=lambda r: json.loads(r["protocol"]).get(
                     "seconds", json.loads(r["protocol"]).get("steps", 0) / r["sample_fps"]
                 ),
@@ -223,7 +278,8 @@ def plot_reports(output, quality, efficiency, evaluations, root):
                 [r["macro_f1_mean"] for r in members],
                 yerr=[r["macro_f1_std"] for r in members],
                 marker="o",
-                label=family,
+                label=f"{_variant_label(variant)}; oracle reset={oracle_reset}; "
+                      f"{_protocol_label(options)}; training={controls}; {sample_fps} Hz",
             )
         ax.set(xlabel="Configured seconds", ylabel="Macro-F1 (%)", title=mode.replace("_", " "))
         ax.legend()
@@ -234,17 +290,19 @@ def plot_reports(output, quality, efficiency, evaluations, root):
         ("state_bytes", "State bytes"),
         ("mean_latency_ms", "Latency per frame (ms)"),
     ):
-        fig, ax = plt.subplots(figsize=(7, 4))
         groups = defaultdict(list)
         for row in efficiency:
-            groups[(row["model"], row["protocol"], row["hardware"], row["scope"])].append(row)
-        for (family, protocol, hardware, scope), members in groups.items():
+            groups[(_variant_identity(row), row["protocol"], row["hardware"], row["scope"])].append(row)
+        if not groups:
+            continue
+        fig, ax = plt.subplots(figsize=(7, 4))
+        for (variant, protocol, hardware, scope), members in groups.items():
             members.sort(key=lambda r: r["stream_length"])
             ax.plot(
                 [r["stream_length"] for r in members],
                 [r[metric] for r in members],
                 marker="o",
-                label=f"{family} {json.loads(protocol)['mode']}",
+                label=f"{_variant_label(variant)}; {_protocol_label(protocol)}; {hardware}; {scope}",
             )
         ax.set(xlabel="Stream length (frames)", ylabel=ylabel)
         if groups:
@@ -258,15 +316,21 @@ def plot_reports(output, quality, efficiency, evaluations, root):
         for row in efficiency:
             protocol = json.loads(row["protocol"])
             if "seconds" in protocol:
-                groups[(row["model"], protocol["mode"])].append((protocol["seconds"], row[metric]))
+                options = json.dumps({k: v for k, v in protocol.items() if k != "seconds"},
+                                     sort_keys=True)
+                group = (_variant_identity(row), options, row["hardware"], row["scope"],
+                         row["stream_length"])
+                groups[group].append((protocol["seconds"], row[metric]))
         if groups:
             fig, ax = plt.subplots(figsize=(7, 4))
-            for (family, mode), values in groups.items():
+            for (variant, options, hardware, scope, stream_length), values in groups.items():
                 collapsed = defaultdict(list)
                 for seconds, value in values:
                     collapsed[seconds].append(value)
                 x = sorted(collapsed)
-                ax.plot(x, [np.mean(collapsed[v]) for v in x], "o-", label=f"{family} {mode}")
+                ax.plot(x, [np.mean(collapsed[v]) for v in x], "o-",
+                        label=f"{_variant_label(variant)}; {_protocol_label(options)}; "
+                              f"{hardware}; {scope}; {stream_length} frames")
             ax.set(xlabel="Configured context/reset seconds", ylabel=metric)
             ax.legend(fontsize=7)
             fig.tight_layout()
@@ -320,6 +384,8 @@ def plot_reports(output, quality, efficiency, evaluations, root):
             plt.close(fig)
     for index, path in enumerate(sorted(root.rglob("analysis.json"))):
         analysis = read_json(path)
+        if not analysis["occlusion_events"]:
+            continue
         buckets = ("short", "medium", "long")
         fig, axes = plt.subplots(1, 2, figsize=(10, 4))
         axes[0].bar(

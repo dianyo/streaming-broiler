@@ -15,9 +15,10 @@ from poultry.common import provenance, read_json, write_json
 from poultry.data.store import load_manifest, load_sequence
 from poultry.deployment.benchmark import synchronize
 from poultry.deployment.streaming import StreamingPredictor
-from poultry.feature_extraction.encoders import FrozenEncoder, crop_rgb
+from poultry.feature_extraction.encoders import FrozenEncoder, crop_rgb, encoder_precision
 
 
+@encoder_precision(False)
 def infer_video(
     prepared,
     output,
@@ -69,6 +70,7 @@ def infer_video(
         torch.cuda.reset_peak_memory_stats(device)
     sampled, encoded, heads, decoded = [], [], [], []
     state_max, observations = 0, 0
+    peak_tracks, peak_frame_observations = 0, 0
     started = time.time()
     for stem, rows in groups.items():
         jobs, arrays, handles, writers = defaultdict(list), {}, {}, {}
@@ -94,6 +96,7 @@ def infer_video(
                     raise RuntimeError(f"Video ended before label frame {frame}")
                 if frame not in jobs:
                     continue
+                peak_frame_observations = max(peak_frame_observations, len(jobs[frame]))
                 synchronize(device)
                 start = time.perf_counter()
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -133,6 +136,7 @@ def infer_video(
                         }
                     )
                     state_max = max(state_max, engine.memory_bytes())
+                    peak_tracks = max(peak_tracks, len(engine.tracks))
                     observations += 1
                     if i == len(arrays[sid]["labels"]) - 1:
                         engine.reset(sid)
@@ -153,6 +157,12 @@ def infer_video(
 
     stats = {
         "scope": "end_to_end_provided_tracks",
+        "selected_track_scope": "test_split_provided_tracks",
+        "selected_sequence_count": sum(len(rows) for rows in groups.values()),
+        "selected_video_stems": sorted(groups),
+        "mean_observations_per_sampled_frame": observations / len(sampled),
+        "peak_observations_per_sampled_frame": peak_frame_observations,
+        "peak_concurrent_temporal_tracks": peak_tracks,
         "hardware_label": hardware_label,
         "sample_fps": manifest["sample_fps"],
         "bird_observations": observations,
@@ -175,10 +185,18 @@ def infer_video(
         "interval_start_unix": started,
         "interval_end_unix": ended,
         "model": model.description(),
+        "temporal_head_execution": {
+            "api": "StreamingPredictor.update", "observations_per_update": 1,
+            "input_dtype": "float32", "autocast_enabled": torch.is_autocast_enabled(device.type),
+            "matmul_tf32": torch.backends.cuda.matmul.allow_tf32,
+            "cudnn_tf32": torch.backends.cudnn.allow_tf32,
+            "scan": "pytorch_reference_one_frame_recurrence"
+                if model.family in {"mamba2", "gated_delta"} else "pytorch",
+        },
         "provenance": provenance(),
         "power_watts": None,
         "energy_joules_per_frame": None,
-        "timing_notes": "Full elapsed includes decode and prediction writes. Sampled-frame latency excludes decode. Provided tracks; detector/tracker excluded.",
+        "timing_notes": "Full elapsed includes decode and prediction writes. Sampled-frame latency excludes decode. FPS pertains only to the selected test-track subset. Provided tracks; detector/tracker excluded.",
     }
     write_json(output / "live_profile.json", stats)
     return stats
@@ -188,6 +206,10 @@ def compare_predictions(reference, candidate, output, tolerance=1e-3):
     reference, candidate = Path(reference), Path(candidate)
     evaluation = read_json(reference / "evaluation.json")
     rows = []
+    acceptance_rule = (
+        "max_probability_error <= tolerance; label agreement is reported separately "
+        "and does not determine numerical acceptance"
+    )
     for row in evaluation["sequences"]:
         sid = row["sequence_id"]
         with np.load(reference / row["prediction_file"], allow_pickle=False) as f:
@@ -209,11 +231,22 @@ def compare_predictions(reference, candidate, output, tolerance=1e-3):
         ):
             raise ValueError(f"Prediction alignment mismatch for {sid}")
         error = float(np.max(np.abs(probabilities - r["probabilities"])))
+        changed = probabilities.argmax(-1) != r["predicted"]
+        sorted_reference = np.sort(r["probabilities"], axis=-1)
+        margins = (sorted_reference[:, -1] - sorted_reference[:, -2]
+                   if sorted_reference.shape[-1] > 1 else np.ones(len(changed)))
+        changed_count = int(changed.sum())
         rows.append(
             {
                 "sequence_id": sid,
                 "max_probability_error": error,
-                "label_agreement": float(np.mean(probabilities.argmax(-1) == r["predicted"])),
+                "label_agreement": float(np.mean(~changed)),
+                "n_observations": len(changed),
+                "decision_equivalent": changed_count == 0,
+                "n_changed_decisions": changed_count,
+                "max_ref_margin_among_changes": float(margins[changed].max())
+                    if changed_count else None,
+                "acceptance_rule": acceptance_rule,
                 "passes_tolerance": error <= tolerance,
             }
         )
@@ -223,6 +256,14 @@ def compare_predictions(reference, candidate, output, tolerance=1e-3):
         "sequences": rows,
         "tolerance": tolerance,
         "passes": all(row["passes_tolerance"] for row in rows),
+        "acceptance_rule": acceptance_rule,
+        "decision_equivalent": all(row["decision_equivalent"] for row in rows),
+        "n_changed_decisions": sum(row["n_changed_decisions"] for row in rows),
+        "label_agreement": 1 - sum(row["n_changed_decisions"] for row in rows)
+            / sum(row["n_observations"] for row in rows),
+        "max_ref_margin_among_changes": max(
+            (row["max_ref_margin_among_changes"] for row in rows
+             if row["max_ref_margin_among_changes"] is not None), default=None),
         "matched_sequences": len(rows),
         "reference_sequences": len(evaluation["sequences"]),
     }

@@ -1,0 +1,144 @@
+{
+  "models": {
+    "frame": "configs/models/frame.json",
+    "tcn": "configs/models/tcn.json",
+    "transformer": "configs/models/transformer.json",
+    "mamba2": "configs/models/mamba2_cuda.json",
+    "gated_delta": "configs/models/gated_delta_cuda.json"
+  },
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "sample_fps": 5,
+  "training": {
+    "amp": true,
+    "epochs": 50,
+    "patience": 10,
+    "validation_chunk_size": 256
+  },
+  "evaluation_chunk_size": 256,
+  "stream_lengths": [
+    100,
+    1000,
+    10000
+  ],
+  "context_benchmark_lengths": [
+    1000
+  ],
+  "hardware_label": "nvidia-a100-40gb",
+  "posture_weight": 0.2,
+  "recurrent_sizes": {
+    "small": {
+      "hidden_dim": 64,
+      "layers": 2
+    },
+    "large": {
+      "hidden_dim": 256,
+      "layers": 4
+    }
+  },
+  "end_to_end": true,
+  "protocols": {
+    "context": [
+      {
+        "mode": "stream",
+        "name": "full_history",
+        "transformer_full_history": true
+      },
+      {
+        "mode": "replay_window",
+        "seconds": 2,
+        "name": "exact_2s"
+      },
+      {
+        "mode": "replay_window",
+        "seconds": 8,
+        "name": "exact_8s"
+      },
+      {
+        "mode": "replay_window",
+        "seconds": 30,
+        "name": "exact_30s"
+      },
+      {
+        "mode": "replay_window",
+        "seconds": 60,
+        "name": "exact_60s"
+      }
+    ],
+    "reset": [
+      {
+        "mode": "stream",
+        "name": "normal"
+      },
+      {
+        "mode": "periodic_reset",
+        "steps": 1,
+        "name": "reset_every_frame"
+      },
+      {
+        "mode": "periodic_reset",
+        "seconds": 2,
+        "name": "reset_2s"
+      },
+      {
+        "mode": "periodic_reset",
+        "seconds": 8,
+        "name": "reset_8s"
+      },
+      {
+        "mode": "periodic_reset",
+        "seconds": 30,
+        "name": "reset_30s"
+      },
+      {
+        "mode": "random_reset",
+        "probability": 0.02,
+        "name": "random_reset"
+      }
+    ],
+    "cache_windows": [
+      {
+        "mode": "cached_window",
+        "seconds": 2,
+        "name": "cache_2s"
+      },
+      {
+        "mode": "cached_window",
+        "seconds": 8,
+        "name": "cache_8s"
+      },
+      {
+        "mode": "cached_window",
+        "seconds": 30,
+        "name": "cache_30s"
+      },
+      {
+        "mode": "cached_window",
+        "seconds": 60,
+        "name": "cache_60s"
+      }
+    ],
+    "occlusion": [
+      {
+        "mode": "stream",
+        "name": "normal"
+      },
+      {
+        "mode": "stream",
+        "name": "oracle_reset_8s",
+        "oracle_occlusion_reset_seconds": 8
+      }
+    ]
+  },
+  "deferred": [
+    "Jetson Orin Nano correctness/latency/RAM/power/energy: deferred at the user's request"
+  ],
+  "stretch": [
+    "1 FPS and near-native 25 FPS complete re-extraction and model comparison",
+    "Alternative encoder (MobileNetV3 or authorized DINOv3 weights): separate frozen feature contract",
+    "Reduced taxonomy auxiliary benchmark only; full taxonomy remains primary"
+  ]
+}

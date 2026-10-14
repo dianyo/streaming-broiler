@@ -19,6 +19,10 @@ def main(argv=None):
     p.add_argument("--official-splits")
     p.add_argument("--groups-json")
     p.add_argument("--protocol", choices=["official", "group"])
+    p.add_argument(
+        "--annotations-only", action="store_true",
+        help="Audit annotations before video acquisition; decoded alignment still needs validation",
+    )
     p = commands.add_parser("audit")
     p.add_argument("--data", required=True)
     p.add_argument("--output", required=True)
@@ -30,6 +34,8 @@ def main(argv=None):
     p.add_argument("--weights", required=True)
     p.add_argument("--raw-root")
     p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--resume", action="store_true",
+                   help="Resume completed videos after verifying identical extraction inputs")
     p.add_argument("--device", default="cuda")
     p = commands.add_parser("train")
     p.add_argument("--features", required=True)
@@ -46,6 +52,8 @@ def main(argv=None):
     p.add_argument("--backend", choices=["reference", "mamba_ssm", "fla"])
     p.add_argument("--device", default="cuda")
     p.add_argument("--oracle-occlusion-reset-seconds", type=float)
+    p.add_argument("--chunk-size", type=int,
+                   help="Checked batched accuracy inference; deployment profiling remains frame-by-frame")
     p = commands.add_parser("analyze")
     p.add_argument("--evaluation", required=True)
     p.add_argument("--output", required=True)
@@ -135,6 +143,7 @@ def main(argv=None):
             load_config(args.labels),
             args.official_splits,
             read_json(args.groups_json) if args.groups_json else None,
+            require_videos=not args.annotations_only,
         )
         result = {"prepared_sequences": len(result["sequences"]), "output": args.output}
     elif args.command == "audit":
@@ -144,16 +153,57 @@ def main(argv=None):
         result = {"usable_sequences": value["usable_sequences"], "output": args.output}
     elif args.command == "extract":
         from poultry.feature_extraction.extract import extract
+        from poultry.data.store import load_manifest
+        import os
+        import time
+        if Path(args.output).exists() and any(Path(args.output).iterdir()) and not args.resume:
+            raise FileExistsError(f"Choose a fresh feature cache or --resume: {args.output}")
+        prepared = load_manifest(args.data)
+        total = sum(r["num_frames"] for r in prepared["sequences"])
+        completed = {}
+        started = time.perf_counter()
+        writer = None
+        central = os.environ.get("POULTRY_TENSORBOARD_DIR")
+        if central:
+            from torch.utils.tensorboard import SummaryWriter
+            writer = SummaryWriter(str(Path(central) / "_feature_extraction"), flush_secs=5)
 
-        value = extract(
-            args.data,
-            args.output,
-            load_config(args.encoder),
-            args.weights,
-            args.raw_root,
-            resolve_device(args.device),
-            args.batch_size,
-        )
+        def observe(fields):
+            current = fields["video"]
+            fields = {**fields, "total_observations": total,
+                      "completed_observations": sum(completed.values()) + fields["observations"],
+                      "completed_videos": len(completed), "updated_at_unix": time.time(),
+                      "total_seconds": time.perf_counter() - started}
+            write_json(Path(args.output) / "status.json", fields)
+            if writer:
+                step = fields["completed_observations"]
+                writer.add_scalar("extraction/observations_completed", step, step)
+                writer.add_scalar("extraction/fraction_complete", step / total, step)
+                writer.add_scalar("extraction/observations_per_second",
+                                  step / max(fields["total_seconds"], 1e-9), step)
+            if fields["phase"] in {"video_completed", "video_reused"}:
+                completed[current] = fields["observations"]
+
+        try:
+            value = extract(
+                args.data, args.output, load_config(args.encoder), args.weights,
+                args.raw_root, resolve_device(args.device), args.batch_size,
+                progress=observe, resume=args.resume,
+            )
+            write_json(Path(args.output) / "status.json", {
+                "phase": "completed", "completed_observations": total,
+                "total_observations": total, "completed_videos": len(completed),
+                "total_seconds": time.perf_counter() - started,
+                "updated_at_unix": time.time(),
+            })
+        except Exception as exc:
+            write_json(Path(args.output) / "status.json", {
+                "phase": "failed", "error": str(exc), "updated_at_unix": time.time(),
+            })
+            raise
+        finally:
+            if writer:
+                writer.close()
         result = {"feature_sequences": len(value["sequences"]), "output": args.output}
     elif args.command == "train":
         from poultry.training.train import train
@@ -183,6 +233,7 @@ def main(argv=None):
             args.output,
             checkpoint,
             oracle_occlusion_reset_seconds=args.oracle_occlusion_reset_seconds,
+            chunk_size=args.chunk_size,
         )
         result = {
             key: value["metrics"][key]

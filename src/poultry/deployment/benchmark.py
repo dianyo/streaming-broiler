@@ -10,6 +10,32 @@ import torch
 
 from poultry.common import provenance, write_json
 from poultry.deployment.streaming import StreamingPredictor
+from poultry.feature_extraction.encoders import encoder_precision
+
+
+def execution_metadata(model, engine, pool):
+    backend = model.config.get("backend", "pytorch")
+    replay = engine.mode == "replay_window"
+    autocast = torch.is_autocast_enabled(pool.device.type)
+    if model.family in {"mamba2", "gated_delta"}:
+        scan = "pytorch_reference_one_frame_recurrence"
+        if replay:
+            scan = ("mamba_chunk_scan_combined" if backend == "mamba_ssm" else
+                    ("chunk_gated_delta_rule" if autocast else "fused_recurrent_gated_delta_rule")
+                    if backend == "fla" else "pytorch_reference_sequence_recurrence")
+    else:
+        scan = "pytorch"
+    return {"api": "StreamingPredictor.update", "observations_per_update": 1,
+            "future_feature_batching": False,
+            "model_call": "forward_complete_trailing_window" if replay else "step",
+            "configured_backend": backend, "scan": scan,
+            "single_frame_prefix_scan": "pytorch_reference_one_frame_recurrence"
+                if model.family in {"mamba2", "gated_delta"} else "pytorch",
+            "input_dtype": str(pool.dtype), "autocast_enabled": autocast,
+            "cudnn_tf32": torch.backends.cudnn.allow_tf32,
+            "matmul_tf32": torch.backends.cuda.matmul.allow_tf32,
+            "model_parameter_dtype": str(next(model.parameters()).dtype),
+            "replay_window_steps": engine.window if replay else None}
 
 
 def synchronize(device):
@@ -18,6 +44,7 @@ def synchronize(device):
 
 
 @torch.inference_mode()
+@encoder_precision(False)
 def benchmark(
     model,
     input_dim,
@@ -44,10 +71,17 @@ def benchmark(
         else torch.randn(min(max(lengths), 256), input_dim, device=device)
     )
     engine = StreamingPredictor(model, fps, protocol)
-    for t in range(warmup):
+    warmup_steps = max(warmup, 20, engine.window) if engine.mode == "replay_window" else warmup
+    warmup_started = time.perf_counter()
+    for t in range(warmup_steps):
         engine.update("warmup", pool[t % len(pool)], t / fps)
     synchronize(device)
+    warmup_report = {"requested_steps": warmup, "steps": warmup_steps,
+                     "seconds": time.perf_counter() - warmup_started,
+                     "excluded_from_measurements": True,
+                     "covers_all_replay_prefix_lengths": engine.mode == "replay_window"}
     engine.reset()
+    execution = execution_metadata(model, engine, pool)
     reports = []
     for length in lengths:
         engine.reset()
@@ -95,6 +129,7 @@ def benchmark(
             "power_note": "Use measured rail logs and integrate over the profiling interval; values are never inferred.",
             "model": model.description(),
             "protocol": protocol or {"mode": "stream"},
+            "execution": execution,
         }
         reports.append(report)
         np.save(output / f"latency_{length}.npy", np.array(latency))
@@ -103,6 +138,8 @@ def benchmark(
         "provenance": provenance(),
         "scope": "temporal_head_only",
         "hardware_label": hardware_label,
+        "execution": execution,
+        "warmup": warmup_report,
         "timing": "Synchronized wall time including streaming API; input features resident on device; excludes decode/encoder.",
         "rss_scope": "Process lifetime high-water mark, includes model/feature pool; run each architecture in a separate process.",
         "input": "supplied cached features"

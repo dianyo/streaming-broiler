@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Select bounded posthoc error windows and inspect their actual decoded video evidence."""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+from poultry.common import IGNORE, digest, fingerprint, provenance, read_json, valid_runs, write_json
+from poultry.data.labels import out_of_sight_ids
+from poultry.data.store import load_manifest, load_sequence, verify_feature_contract
+from poultry.evaluation.metrics import segments
+from poultry.feature_extraction.encoders import crop_rgb
+
+FAMILIES = ("frame", "tcn", "transformer", "mamba2", "gated_delta")
+CATEGORIES = {
+    "occlusion": "Error within 2 seconds before or 8 seconds after a labelled Out_of_sight interval with visible reappearance.",
+    "short_transition": "Error near a labelled transition involving a behavior segment lasting at most 2 seconds.",
+    "long_behavior": "Error within one uninterrupted labelled behavior lasting at least 30 seconds.",
+    "rare_behavior": "Error on a categorical action with fewer than 1,000 supervised TRAIN observations.",
+    "inactive_resting": "Observed Inactive/Resting categorical confusion; visual similarity requires manual verification.",
+    "invalid_partial_crop": "Invalid crop or box touching the image edge, with nearby labelled errors; truncation/visibility cause requires manual verification.",
+    "out_of_sight": "Incorrect prediction during a labelled Out_of_sight interval.",
+    "crowded_background": "High cross-model disagreement error window for manual crowding assessment; crowding is not automatically established.",
+    "label_ambiguity": "Shared wrong prediction from at least three models for manual label/visual ambiguity assessment; annotation error is not automatically established.",
+}
+MANUAL = {"inactive_resting", "invalid_partial_crop", "crowded_background", "label_ambiguity"}
+
+
+def safe_path(root, relative):
+    relative = Path(relative)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"Unsafe artifact path: {relative}")
+    return Path(root) / relative
+
+
+def collect(root, features):
+    """Require aligned complete main-test predictions; never use test to select a model."""
+    root, features = Path(root).resolve(), Path(features).resolve()
+    manifest = load_manifest(features)
+    schema = read_json(features / "label_schema.json")
+    contract_hash = verify_feature_contract(features, manifest)
+    fixture = manifest["dataset_version"].startswith("SYNTHETIC_")
+    if manifest["split_definition"]["protocol"] != "official" and not fixture:
+        raise ValueError("Primary error review requires the frozen official split")
+    research_hash = None
+    if (root / "research_manifest.json").exists():
+        from poultry.experiments import _validate_contract, verified_tasks
+        plan = read_json(root / "research_manifest.json")
+        _validate_contract(plan, verify_content=True)
+        if plan["contract"]["feature_contract_hash"] != contract_hash:
+            raise ValueError("Research run and review feature contracts differ")
+        verified = verified_tasks(plan, root)
+        main = [t for t in plan["tasks"] if t["kind"] == "evaluate" and t["stage"] == "main_test"]
+        if len(main) < 15 or any(t["id"] not in verified for t in main):
+            raise ValueError("Complete all frozen main-test seeds before posthoc error review")
+        research_hash = plan["contract_hash"]
+    elif not fixture:
+        raise ValueError("Real error review requires a frozen research manifest and verified evaluations")
+    counts = np.zeros(len(schema["actions"]), dtype=np.int64)
+    for row in manifest["sequences"]:
+        if row["split"] == "train":
+            if digest(safe_path(features, row["sequence_file"])) != row["sequence_sha256"]:
+                raise ValueError("Corrupt training labels during rarity accounting")
+            labels = load_sequence(features, row)["labels"]
+            counts += np.bincount(labels[labels != IGNORE], minlength=len(counts))
+    test_rows = {r["sequence_id"]: r for r in manifest["sequences"] if r["split"] == "test"}
+    if not test_rows:
+        raise ValueError("No test sequences available for review")
+    evaluations, prediction_rows, source_files = {}, {}, {}
+    split_hash = fingerprint(manifest["split_definition"])
+    for family in FAMILIES:
+        path = root / "main" / family / "seed0" / "stream" / "evaluation"
+        value = read_json(path / "evaluation.json")
+        if (value["split"] != "test" or value["feature_contract_hash"] != contract_hash
+                or value["split_hash"] != split_hash or value["label_schema"] != schema
+                or value["training_config"]["seed"] != 0 or value["model"]["family"] != family
+                or value["protocol"].get("mode") != "stream"
+                or value.get("oracle_occlusion_reset_seconds") is not None):
+            raise ValueError("Main predictions changed split/features/schema/seed/stream protocol")
+        ids = [r["sequence_id"] for r in value["sequences"]]
+        if len(ids) != len(set(ids)) or set(ids) != set(test_rows):
+            raise ValueError("Main evaluation omitted or duplicated test sequences")
+        saved_counts = value.get("training_frame_counts")
+        if saved_counts is not None and not np.array_equal(saved_counts, counts):
+            raise ValueError("Model training counts differ from verified TRAIN label counts")
+        evaluations[family] = path
+        prediction_rows[family] = {r["sequence_id"]: r for r in value["sequences"]}
+        checkpoint = root / "main" / family / "seed0" / "fit" / "best.pt"
+        source_files[str(path / "evaluation.json")] = digest(path / "evaluation.json")
+        source_files[str(checkpoint)] = digest(checkpoint)
+    sequences = {}
+    for sid, row in sorted(test_rows.items()):
+        if digest(safe_path(features, row["sequence_file"])) != row["sequence_sha256"]:
+            raise ValueError(f"Corrupt source test annotations: {sid}")
+        original = load_sequence(features, row)
+        predicted, probabilities, prediction_sources = [], [], {}
+        for family in FAMILIES:
+            prediction_row = prediction_rows[family][sid]
+            if any(prediction_row.get(key) != row[key] for key in row):
+                raise ValueError("Prediction row changed source annotation metadata")
+            path = safe_path(evaluations[family], prediction_row["prediction_file"])
+            with np.load(path, allow_pickle=False) as file:
+                arrays = {key: file[key] for key in file.files}
+            for key in ("labels", "frame_indices", "timestamps", "crop_valid"):
+                if not np.array_equal(arrays[key], original[key]):
+                    raise ValueError(f"Cross-model/source frame alignment differs: {family}/{sid}/{key}")
+            p, probability = arrays["predicted"], arrays["probabilities"]
+            if (len(p) != row["num_frames"] or probability.shape != (len(p), len(counts))
+                    or not np.isfinite(probability).all()
+                    or not np.allclose(probability.sum(-1), 1, atol=1e-4)
+                    or not np.array_equal(p, probability.argmax(-1))):
+                raise ValueError(f"Invalid saved predictions: {family}/{sid}")
+            predicted.append(p)
+            probabilities.append(probability)
+            prediction_sources[str(path)] = digest(path)
+        sequences[sid] = {"row": row, "arrays": original, "predicted": np.stack(predicted),
+                          "probabilities": np.stack(probabilities),
+                          "prediction_sources_sha256": prediction_sources}
+    return {"root": root, "features": features, "manifest": manifest, "schema": schema,
+            "feature_contract_hash": contract_hash, "split_hash": split_hash,
+            "research_contract_hash": research_hash, "train_counts": counts,
+            "sequences": sequences, "source_files_sha256": source_files, "fixture": fixture}
+
+
+def window(anchor, length, fps, seconds):
+    width = min(length, max(1, round(fps * seconds)))
+    start = max(0, min(length - width, anchor - width // 2))
+    return start, start + width
+
+
+def select_cases(data, per_category=2, window_seconds=12, rare_threshold=1000):
+    if not 1 <= per_category <= 2 or not 0 < window_seconds <= 60 or rare_threshold < 1:
+        raise ValueError("Review selection must be bounded: 1–2 cases/category, <=60 seconds/window")
+    candidates = defaultdict(list)
+    fps = data["manifest"]["sample_fps"]
+    oos = out_of_sight_ids(data["schema"])
+    names = data["schema"]["actions"]
+    pair = {i for i, name in enumerate(names) if name.lower() in {"inactive", "resting"}}
+    rare = np.flatnonzero(data["train_counts"] < rare_threshold)
+    for sid, sequence in data["sequences"].items():
+        arrays, p = sequence["arrays"], sequence["predicted"]
+        y, valid = arrays["labels"], arrays["labels"] != IGNORE
+        error_models = ((p != y[None]) & valid[None]).sum(0)
+        disagreement = np.array([len(set(p[:, i])) - 1 for i in range(len(y))])
+        runs = segments(y, (IGNORE,))
+
+        def candidate(category, indices, observed):
+            indices = np.asarray(list(indices), dtype=int)
+            if len(indices) == 0 or not np.any(error_models[indices]):
+                return
+            weights = error_models[indices] * 10 + disagreement[indices]
+            anchor = int(indices[int(np.argmax(weights))])
+            focus = observed.get("geometry_index", observed.get("boundary_index"))
+            if category == "occlusion":
+                focus = observed["occlusion_stop"]
+            center = anchor if focus is None else (anchor + int(focus)) // 2
+            start, stop = window(center, len(y), fps, window_seconds)
+            supervised = int(valid[start:stop].sum())
+            candidates[category].append({"sequence_id": sid, "anchor_index": anchor,
+                "start_index": start, "stop_index": stop, "observed": observed,
+                "window_errors": int(error_models[start:stop].sum()),
+                "window_supervised_frames": supervised,
+                "window_error_fraction": float(error_models[start:stop].sum() / max(5 * supervised, 1)),
+                "anchor_models_in_error": int(error_models[anchor]),
+                "anchor_distinct_predictions": int(disagreement[anchor] + 1)})
+
+        for start, stop in valid_runs(np.isin(y, oos)):
+            reappearance = stop < len(y) and y[stop] != IGNORE and y[stop] not in oos
+            if reappearance:
+                candidate("occlusion", range(max(0, start - round(2 * fps)),
+                                               min(len(y), stop + round(8 * fps))),
+                          {"occlusion_start": start, "occlusion_stop": stop,
+                           "occlusion_seconds": (stop - start) / fps, "visible_reappearance": True})
+            candidate("out_of_sight", range(start, stop),
+                      {"occlusion_start": start, "occlusion_stop": stop,
+                       "occlusion_seconds": (stop - start) / fps})
+        for label, start, stop in runs:
+            duration = (stop - start) / fps
+            if duration >= 30:
+                candidate("long_behavior", range(start, stop),
+                          {"action": names[label], "segment_start": start, "segment_stop": stop,
+                           "segment_seconds": duration})
+            if duration <= 2:
+                transitions = [i for i in (start, stop) if 0 < i < len(y)
+                               and y[i - 1] != IGNORE and y[i] != IGNORE and y[i - 1] != y[i]]
+                for boundary in transitions:
+                    candidate("short_transition", range(max(0, boundary - round(fps)),
+                                                          min(len(y), boundary + round(fps) + 1)),
+                              {"boundary_index": boundary, "short_segment_start": start,
+                               "short_segment_stop": stop, "short_segment_seconds": duration})
+        candidate("rare_behavior", np.flatnonzero(np.isin(y, rare)),
+                  {"rarity_source": "TRAIN labels only", "threshold_train_frames": rare_threshold})
+        if len(pair) == 2:
+            confusion = np.isin(y, list(pair)) & ((np.isin(p, list(pair)) & (p != y[None])).any(0))
+            candidate("inactive_resting", np.flatnonzero(confusion),
+                      {"label_pair": [names[i] for i in sorted(pair)], "visual_similarity_confirmed": False})
+        boxes = arrays["bboxes"]
+        touching = ((boxes[:, :2] <= 0.01).any(1) | (boxes[:, 2:] >= .99).any(1))
+        geometry = ~arrays["crop_valid"].astype(bool) | touching
+        for index in np.flatnonzero(geometry):
+            candidate("invalid_partial_crop", range(max(0, index - round(2 * fps)),
+                                                       min(len(y), index + round(2 * fps) + 1)),
+                      {"geometry_index": int(index), "crop_valid": bool(arrays["crop_valid"][index]),
+                       "box_touches_frame_edge": bool(touching[index]), "truncation_confirmed": False})
+        candidate("crowded_background", np.flatnonzero((error_models > 0) & (disagreement > 0)),
+                  {"selection_proxy": "cross-model prediction disagreement", "crowding_confirmed": False})
+        consensus_wrong = np.array([max(np.bincount(p[:, i], minlength=len(names))) >= 3
+                                    and error_models[i] >= 3 for i in range(len(y))])
+        candidate("label_ambiguity", np.flatnonzero(consensus_wrong),
+                  {"selection_proxy": "at least three models share an incorrect prediction",
+                   "label_ambiguity_confirmed": False})
+    categories, cases, by_window = {}, [], {}
+    for category, criterion in CATEGORIES.items():
+        # At most one candidate per sequence in a category; ties are lexical, never random.
+        ranked = sorted(candidates[category], key=lambda c: (-c["window_error_fraction"],
+                       -c["window_errors"], c["sequence_id"], c["anchor_index"]))
+        chosen, seen = [], set()
+        for candidate in ranked:
+            if candidate["sequence_id"] in seen:
+                continue
+            seen.add(candidate["sequence_id"])
+            chosen.append(candidate)
+            if len(chosen) == per_category:
+                break
+        ids = []
+        for candidate in chosen:
+            key = (candidate["sequence_id"], candidate["start_index"], candidate["stop_index"])
+            if key not in by_window:
+                case = {"case_id": f"case_{len(cases) + 1:02d}", **copy.deepcopy(candidate),
+                        "categories": [], "category_evidence": {}, "manual_review_status": "pending"}
+                cases.append(case)
+                by_window[key] = case
+            case = by_window[key]
+            case["categories"].append(category)
+            case["category_evidence"][category] = {**candidate["observed"],
+                                                    "error_anchor_index": candidate["anchor_index"]}
+            ids.append(case["case_id"])
+        categories[category] = {"status": "selected" if ids else "no_case", "criterion": criterion,
+            "manual_causal_verification_needed": category in MANUAL,
+            "eligible_sequences": len({c["sequence_id"] for c in ranked}), "case_ids": ids,
+            "reason_if_empty": None if ids else "No labelled qualifying error window under the fixed criteria; no example fabricated."}
+    return cases, categories
+
+
+def sample_indices(start, stop, anchor, maximum=6, required=()):
+    # Event/geometry witnesses take priority over evenly spaced scenery frames.
+    chosen = []
+    priorities = [*required, anchor, start, stop - 1,
+                  *np.linspace(start, stop - 1, min(maximum, stop - start), dtype=int).tolist()]
+    for index in priorities:
+        index = int(index)
+        if start <= index < stop and index not in chosen:
+            chosen.append(index)
+        if len(chosen) >= min(maximum, stop - start):
+            break
+    return sorted(chosen)
+
+
+def decode_frames(path, native_indices, native_fps):
+    import cv2
+    cap = cv2.VideoCapture(str(path))
+    try:
+        if not cap.isOpened() or abs(cap.get(cv2.CAP_PROP_FPS) - native_fps) > .01:
+            raise ValueError(f"Cannot decode expected native FPS: {path}")
+        frames = {}
+        for index in sorted(set(native_indices)):
+            if index < 0:
+                raise ValueError("Negative native frame index")
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+            ok, bgr = cap.read()
+            if not ok or abs(cap.get(cv2.CAP_PROP_POS_FRAMES) - index - 1) > .25:
+                raise ValueError(f"Decoded frame alignment failed: {path}:{index}")
+            frames[index] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        return frames
+    finally:
+        cap.release()
+
+
+def make_contact_sheets(sequence, indices, frames, schema, frame_base, directory):
+    from PIL import Image, ImageDraw
+    tile_w, tile_h = 480, 350
+    columns = 3
+    height = tile_h * ((len(indices) + columns - 1) // columns)
+    crops = Image.new("RGB", (tile_w * columns, height), "#edf1f4")
+    context = Image.new("RGB", crops.size, "#edf1f4")
+    descriptors = []
+    arrays = sequence["arrays"]
+    for panel, index in enumerate(indices):
+        native = int(arrays["frame_indices"][index]) - frame_base
+        frame = frames[native]
+        bbox = arrays["bboxes"][index]
+        valid = bool(arrays["crop_valid"][index])
+        label = int(arrays["labels"][index])
+        action = "MASKED: no supervised label" if label == IGNORE else schema["actions"][label]
+        x, y = (panel % columns) * tile_w, (panel // columns) * tile_h
+        preview = None
+        finite_bbox = bool(np.isfinite(bbox).all())
+        if finite_bbox:
+            try:
+                preview = crop_rgb(frame, bbox, sequence["crop_margin"])
+            except (ValueError, OverflowError):
+                pass
+        raw = Image.fromarray(frame)
+        raw_draw = ImageDraw.Draw(raw)
+        h, w = frame.shape[:2]
+        bounds = [max(0, min(w - 1, float(bbox[0]) * w)),
+                  max(0, min(h - 1, float(bbox[1]) * h)),
+                  max(0, min(w - 1, float(bbox[2]) * w)),
+                  max(0, min(h - 1, float(bbox[3]) * h))]
+        if finite_bbox and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+            raw_draw.rectangle(bounds, outline="#ff2438", width=max(2, w // 350))
+        raw.thumbnail((tile_w - 12, 260))
+        context.paste(raw, (x + (tile_w - raw.width) // 2, y + 6))
+        crop = Image.fromarray(preview) if preview is not None else Image.new("RGB", (224, 224), "#cccccc")
+        crop.thumbnail((tile_w - 12, 260))
+        crops.paste(crop, (x + (tile_w - crop.width) // 2, y + 6))
+        text = [f"sample {index}; annotation frame {int(arrays['frame_indices'][index])}; native {native}",
+                f"time {float(arrays['timestamps'][index]):.3f}s; target {action}"[:77],
+                "raw margin crop; encoder input valid" if valid else "VISUAL PREVIEW ONLY: encoder input was ZERO/MASKED"]
+        for sheet in (crops, context):
+            draw = ImageDraw.Draw(sheet)
+            for line, content in enumerate(text):
+                draw.text((x + 6, y + 268 + line * 20), content,
+                          fill="#142334" if valid else "#8a1728")
+        descriptors.append({"sample_index": int(index), "annotation_frame_index": int(arrays["frame_indices"][index]),
+            "native_frame_index": native, "timestamp": float(arrays["timestamps"][index]),
+            "crop_valid": valid, "target": label, "target_name": action,
+            "bbox": [float(v) if np.isfinite(v) else None for v in bbox],
+            "bbox_finite": finite_bbox, "decoded_rgb_sha256": hashlib.sha256(frame.tobytes()).hexdigest(),
+            "raw_margin_crop_sha256": hashlib.sha256(preview.tobytes()).hexdigest() if preview is not None else None,
+            "encoder_input_was_zero": not valid})
+    crops.save(directory / "crop_contact_sheet.png")
+    context.save(directory / "full_frame_context.png")
+    return descriptors
+
+
+def timeline(sequence, start, stop, schema, output, title):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
+    arrays, p = sequence["arrays"], sequence["predicted"]
+    y, names = arrays["labels"][start:stop], schema["actions"]
+    values = np.vstack([y, p[:, start:stop]])
+    cmap = plt.get_cmap("turbo", len(names)).copy()
+    cmap.set_bad("#bcbfc5")
+    fig, ax = plt.subplots(figsize=(14.4, 4.8))
+    ax.imshow(np.ma.masked_equal(values, IGNORE), aspect="auto", interpolation="nearest",
+              cmap=cmap, vmin=-.5, vmax=len(names) - .5)
+    for i in np.flatnonzero(y == IGNORE):
+        ax.axvspan(i - .5, i + .5, color="#cccccc", alpha=.35, hatch="//", linewidth=0)
+    for model in range(5):
+        error = (p[model, start:stop] != y) & (y != IGNORE)
+        ax.scatter(np.flatnonzero(error), np.full(error.sum(), model + 1),
+                   marker=".", color="black", s=9)
+    ticks = np.unique(np.linspace(0, stop - start - 1, min(7, stop - start), dtype=int))
+    ax.set_xticks(ticks, [f"{arrays['timestamps'][start + i]:.2f}" for i in ticks])
+    ax.set_yticks(range(6), ["Ground truth", *FAMILIES])
+    ax.set_xlabel("Annotation timestamp (s); black dots indicate labelled prediction errors; hatched spans are masked")
+    ax.set_title(title)
+    present = sorted(set(values.ravel()) - {IGNORE})
+    ax.legend(handles=[Patch(color=cmap(label), label=names[label]) for label in present],
+              loc="upper center", bbox_to_anchor=(.5, -.18), ncol=min(4, len(present)), fontsize=7)
+    fig.tight_layout()
+    fig.savefig(output, dpi=120, bbox_inches="tight")
+    plt.close(fig)
+
+
+def review(root, features, raw_root, output, per_category=2, window_seconds=12):
+    from PIL import Image, ImageDraw
+    output = Path(output).resolve()
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError("Use a fresh review output to preserve existing inspection artifacts")
+    data = collect(root, features)
+    cases, categories = select_cases(data, per_category, window_seconds)
+    raw_root = Path(raw_root).resolve()
+    by_video = defaultdict(set)
+    selected = {}
+    frame_base = data["manifest"]["data_config"]["frame_index_base"]
+    for case in cases:
+        sequence = data["sequences"][case["sequence_id"]]
+        witnesses = []
+        for observed in case["category_evidence"].values():
+            for key in ("geometry_index", "boundary_index", "occlusion_start", "occlusion_stop"):
+                if key in observed:
+                    witnesses.append(observed[key])
+        witnesses.extend(observed["error_anchor_index"] for observed in case["category_evidence"].values())
+        indices = sample_indices(case["start_index"], case["stop_index"], case["anchor_index"],
+                                 required=witnesses)
+        selected[case["case_id"]] = indices
+        by_video[sequence["row"]["video_file"]].update(int(sequence["arrays"]["frame_indices"][i]) - frame_base
+                                                      for i in indices)
+    decoded, video_hashes = {}, {}
+    for relative, indices in sorted(by_video.items()):
+        path = safe_path(raw_root, relative)
+        video_hashes[str(path)] = digest(path)
+        decoded[relative] = decode_frames(path, indices, data["manifest"]["native_fps"])
+    output.mkdir(parents=True)
+    for case in cases:
+        sequence = data["sequences"][case["sequence_id"]]
+        sequence["crop_margin"] = data["manifest"]["data_config"]["crop_margin"]
+        directory = output / "cases" / case["case_id"]
+        directory.mkdir(parents=True)
+        start, stop = case["start_index"], case["stop_index"]
+        case["video_stem"] = sequence["row"]["video_stem"]
+        case["video_file"] = sequence["row"]["video_file"]
+        case["sequence_annotation_sha256"] = sequence["row"]["sequence_sha256"]
+        case["prediction_sources_sha256"] = sequence["prediction_sources_sha256"]
+        case["frames"] = make_contact_sheets(sequence, selected[case["case_id"]],
+            decoded[case["video_file"]], data["schema"], frame_base, directory)
+        timeline(sequence, start, stop, data["schema"], directory / "aligned_timeline.png",
+                 f"{case['case_id']} / {case['sequence_id']} / {', '.join(case['categories'])}")
+        arrays = sequence["arrays"]
+        np.savez_compressed(directory / "aligned_predictions.npz", labels=arrays["labels"][start:stop],
+            predicted=sequence["predicted"][:, start:stop], probabilities=sequence["probabilities"][:, start:stop],
+            frame_indices=arrays["frame_indices"][start:stop], timestamps=arrays["timestamps"][start:stop],
+            crop_valid=arrays["crop_valid"][start:stop], bboxes=arrays["bboxes"][start:stop],
+            family_order=np.asarray(FAMILIES))
+        images = [Image.open(directory / name).convert("RGB") for name in
+                  ("full_frame_context.png", "crop_contact_sheet.png", "aligned_timeline.png")]
+        width = max(im.width for im in images)
+        resized = [im.resize((width, round(im.height * width / im.width))) for im in images]
+        sheet = Image.new("RGB", (width, sum(im.height for im in resized) + 45), "white")
+        ImageDraw.Draw(sheet).text((10, 10),
+            "POSTHOC QUALITATIVE REVIEW / manual causal verification pending / seed 0, all five families", fill="black")
+        top = 45
+        for image in resized:
+            sheet.paste(image, (0, top)); top += image.height
+        sheet.save(directory / "evidence_sheet.png")
+        case["images"] = {name: str((directory / (name + ".png")).relative_to(output)) for name in
+                          ("crop_contact_sheet", "full_frame_context", "aligned_timeline", "evidence_sheet")}
+        case["aligned_predictions"] = str((directory / "aligned_predictions.npz").relative_to(output))
+        case["manual_verification_needed"] = [cat for cat in case["categories"] if cat in MANUAL]
+    source_files = {**data["source_files_sha256"], **video_hashes,
+        str(data["features"] / "manifest.json"): digest(data["features"] / "manifest.json"),
+        str(data["features"] / "label_schema.json"): digest(data["features"] / "label_schema.json")}
+    result = {
+        "format_version": 1, "created_at_unix": time.time(), "scope": "posthoc qualitative error analysis only",
+        "does_not_select_models_or_tune_protocol": True, "feature_contract_hash": data["feature_contract_hash"],
+        "split_hash": data["split_hash"], "research_contract_hash": data["research_contract_hash"],
+        "dataset_version": data["manifest"]["dataset_version"], "fixture_warning": "Synthetic test fixture, not research evidence" if data["fixture"] else None,
+        "raw_root": str(raw_root), "features": str(data["features"]), "family_order": list(FAMILIES), "seed": 0,
+        "selection": {"deterministic": True, "cases_per_category": per_category,
+            "window_seconds": window_seconds, "max_contact_frames_per_case": 6,
+            "short_behavior_seconds": 2, "long_behavior_seconds": 30, "rare_threshold_train_frames": 1000,
+            "rare_counts_source": "All supervised TRAIN labels; test counts never define rarity",
+            "train_class_counts": {name: int(n) for name, n in zip(data["schema"]["actions"], data["train_counts"])},
+            "ranking": "Window error fraction, model-error count, lexical sequence ID, earliest anchor; one sequence per category; identical windows shared"},
+        "categories": categories, "cases": cases, "source_files_sha256": source_files,
+        "files_sha256": {str(p.relative_to(output)): digest(p) for p in sorted(output.rglob("*")) if p.is_file()},
+        "generator_sha256": digest(__file__), "provenance": provenance(),
+        "manual_review_status": "pending",
+        "interpretation_limits": "Error windows are selected after evaluation and are not an independent performance estimate. Crowding, truncation, visual similarity and label ambiguity remain unverified hypotheses until actual image/video inspection is recorded separately. Masked targets are never scored or connected across gaps.",
+    }
+    write_json(output / "review_manifest.json", result)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--features", required=True)
+    parser.add_argument("--raw-root", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--cases-per-category", type=int, default=2, choices=(1, 2))
+    parser.add_argument("--window-seconds", type=float, default=12)
+    args = parser.parse_args()
+    result = review(args.root, args.features, args.raw_root, args.output,
+                    args.cases_per_category, args.window_seconds)
+    print({"cases": len(result["cases"]), "categories": {k: v["status"] for k, v in result["categories"].items()},
+           "manifest": str(Path(args.output).resolve() / "review_manifest.json"), "manual_review": "pending"})
+
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,7 @@
 # Jetson phase after model selection
 
+**TODO — explicitly deferred by the user.** Complete the GPU comparison and deployment package first. On-device prediction parity, long-stream memory stability, latency/FPS, RAM and measured power/energy remain pending until an Orin Nano is available. Desktop A100 measurements must not be labelled as Jetson results.
+
 Select trained checkpoints from the controlled VM experiments first. Jetson Orin Nano is the eventual target; no deployment performance has been measured yet. Use the JetPack-compatible NVIDIA Torch/torchvision build for that device rather than installing desktop CUDA wheels. Keep its Python/library freeze, JetPack version, power mode, clock policy and thermal conditions with the run. The main project stack and optimized training scans do not determine the Jetson runtime stack.
 
 The temporal reference recurrence needs ordinary PyTorch ops, not Triton/Mamba compiled extensions. If the Jetson Torch version cannot satisfy the main package's declared >=2.7 dependency, run from `PYTHONPATH=src` in a device-specific environment after checking its APIs. This is an unverified compatibility path, not a guarantee for arbitrary old builds. Run the CPU/reference unit tests and fixed-sample prediction comparison on-device before throughput claims.
