@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -74,6 +75,7 @@ class PostTrainingSweepTests(unittest.TestCase):
                 seeds=None,
                 device="cpu",
                 chunk_size=8,
+                eval_batch_size=None,
                 qualitative=None,
                 qualitative_seed=0,
                 raw_root=None,
@@ -82,6 +84,7 @@ class PostTrainingSweepTests(unittest.TestCase):
             )
             result = posttrain.run(args)
             self.assertEqual(result["runs"], 1)
+            self.assertEqual(read_json(output / "posttrain_plan.json")["eval_batch_size"], 128)
             self.assertTrue((output / "runs.csv").is_file())
             self.assertTrue((output / "summary.csv").is_file())
             self.assertTrue((output / "per_class.csv").is_file())
@@ -97,6 +100,40 @@ class PostTrainingSweepTests(unittest.TestCase):
             self.assertTrue(list((evaluation / "predictions").glob("*.npz")))
             # Matching receipts make a repeated analysis read-only with respect to inference.
             self.assertEqual(posttrain.run(args)["runs"], 1)
+
+            # A crash after evaluation can resume analysis without running inference again.
+            receipt = output / "evaluations/core/frame_tiny/seed0/receipt.json"
+            receipt.unlink()
+            with mock.patch.object(
+                posttrain,
+                "evaluate_model",
+                side_effect=AssertionError("inference must be reused"),
+            ):
+                self.assertEqual(posttrain.run(args)["runs"], 1)
+
+    def test_posttrain_plan_allows_only_compatible_monotonic_growth(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "posttrain_plan.json"
+            base = {"split": "val", "device": "cuda", "chunk_size": 256}
+            first = {
+                **base,
+                "generator_sha256": "old",
+                "selected_runs": [{"suite": "core", "name": "tcn", "seed": 0}],
+            }
+            extended = {
+                **base,
+                "generator_sha256": "new",
+                "selected_runs": [
+                    {"suite": "core", "name": "tcn", "seed": 0},
+                    {"suite": "core", "name": "tcn", "seed": 1},
+                ],
+            }
+            posttrain.reconcile_posttrain_plan(path, first)
+            posttrain.reconcile_posttrain_plan(path, extended, allow_growth=True)
+            self.assertEqual(read_json(path), extended)
+            incompatible = {**extended, "device": "cpu"}
+            with self.assertRaisesRegex(ValueError, "selection changed"):
+                posttrain.reconcile_posttrain_plan(path, incompatible, allow_growth=True)
 
     def test_test_split_requires_explicit_frozen_names(self):
         with tempfile.TemporaryDirectory() as temporary:

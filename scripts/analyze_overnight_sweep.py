@@ -64,7 +64,20 @@ def parser():
     value.add_argument("--names", nargs="+", help="Analyze only these frozen sweep model names")
     value.add_argument("--seeds", type=int, nargs="+", help="Analyze only these seeds")
     value.add_argument("--device", default="cuda")
-    value.add_argument("--chunk-size", type=int, default=256)
+    value.add_argument(
+        "--chunk-size",
+        type=int,
+        default=256,
+        help="Temporal frames per causal forward chunk within each sequence",
+    )
+    value.add_argument(
+        "--eval-batch-size",
+        type=int,
+        help=(
+            "Independent sequences stacked per GPU forward pass; defaults to 128 for a new "
+            "output and retains the frozen value for an existing output"
+        ),
+    )
     value.add_argument(
         "--qualitative",
         nargs="+",
@@ -123,7 +136,7 @@ def _safe_component(value):
     return value
 
 
-def _identity(plan, run, split, chunk_size, device):
+def _identity(plan, run, split, chunk_size, device, eval_batch_size=1):
     features = Path(run["features"])
     checkpoint = Path(run["fit"]) / "best.pt"
     return {
@@ -135,6 +148,7 @@ def _identity(plan, run, split, chunk_size, device):
         "temporal_stride": run["temporal_stride"],
         "split": split,
         "chunk_size": chunk_size,
+        "eval_batch_size": eval_batch_size,
         "device": device,
         "generator_sha256": digest(__file__),
         "analysis_sha256": digest(PROJECT / "src/poultry/evaluation/analysis.py"),
@@ -146,39 +160,90 @@ def _identity(plan, run, split, chunk_size, device):
     }
 
 
-def evaluate_run(plan, run, output, split, device, chunk_size):
+def _without_generator(identity):
+    value = {key: item for key, item in identity.items() if key != "generator_sha256"}
+    value.setdefault("eval_batch_size", 1)
+    return value
+
+
+def reconcile_posttrain_plan(path, identity, allow_growth=False):
+    if not path.is_file():
+        write_json(path, identity)
+        return
+    previous = read_json(path)
+    if previous == identity:
+        return
+    previous_base = {
+        key: value
+        for key, value in previous.items()
+        if key not in {"generator_sha256", "selected_runs"}
+    }
+    current_base = {
+        key: value
+        for key, value in identity.items()
+        if key not in {"generator_sha256", "selected_runs"}
+    }
+    previous_base.setdefault("eval_batch_size", 1)
+    current_base.setdefault("eval_batch_size", 1)
+    previous_runs = {
+        (run["suite"], run["name"], run["seed"])
+        for run in previous.get("selected_runs", [])
+    }
+    current_runs = {
+        (run["suite"], run["name"], run["seed"])
+        for run in identity["selected_runs"]
+    }
+    selection_matches = previous_runs == current_runs or (
+        allow_growth and previous_runs < current_runs
+    )
+    if previous_base == current_base and selection_matches:
+        write_json(path, identity)
+        return
+    raise ValueError(f"Post-training selection changed; choose a fresh --output: {path.parent}")
+
+
+def evaluate_run(plan, run, output, split, device, chunk_size, eval_batch_size=1):
     name = _safe_component(run["name"])
     directory = output / "evaluations" / _safe_component(run["suite"]) / name / f"seed{run['seed']}"
     evaluation_root = directory / "evaluation"
     analysis_root = directory / "analysis"
     receipt_path = directory / "receipt.json"
-    identity = _identity(plan, run, split, chunk_size, device)
+    identity = _identity(plan, run, split, chunk_size, device, eval_batch_size)
     if receipt_path.is_file():
         receipt = read_json(receipt_path)
-        if receipt.get("identity") != identity:
-            raise ValueError(f"Existing post-training result has a different identity: {directory}")
         for key, path in (
             ("evaluation_sha256", evaluation_root / "evaluation.json"),
             ("analysis_sha256", analysis_root / "analysis.json"),
         ):
             if not path.is_file() or receipt.get(key) != digest(path):
                 raise ValueError(f"Existing post-training artifact changed: {path}")
+        previous_identity = receipt.get("identity", {})
+        if previous_identity != identity:
+            if _without_generator(previous_identity) != _without_generator(identity):
+                raise ValueError(
+                    f"Existing post-training result has a different identity: {directory}"
+                )
+            receipt["identity"] = identity
+            write_json(receipt_path, receipt)
     else:
         if directory.exists() and any(directory.iterdir()):
-            raise FileExistsError(
-                f"Incomplete post-training output exists; preserve or move it first: {directory}"
+            if not (evaluation_root / "evaluation.json").is_file():
+                raise FileExistsError(
+                    f"Incomplete post-training inference exists; preserve or move it first: {directory}"
+                )
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+            checkpoint_path = Path(run["fit"]) / "best.pt"
+            model, checkpoint = load_checkpoint(checkpoint_path, device)
+            evaluate_model(
+                model,
+                run["features"],
+                split,
+                output=evaluation_root,
+                checkpoint=checkpoint,
+                chunk_size=chunk_size,
+                sequence_batch_size=eval_batch_size,
             )
-        directory.mkdir(parents=True, exist_ok=True)
-        checkpoint_path = Path(run["fit"]) / "best.pt"
-        model, checkpoint = load_checkpoint(checkpoint_path, device)
-        evaluate_model(
-            model,
-            run["features"],
-            split,
-            output=evaluation_root,
-            checkpoint=checkpoint,
-            chunk_size=chunk_size,
-        )
         analyze(evaluation_root, analysis_root)
         write_json(
             receipt_path,
@@ -418,41 +483,70 @@ def run(args):
     output = (args.output or root / f"posttrain_{args.split}").resolve()
     if args.chunk_size < 1:
         raise ValueError("--chunk-size must be positive")
+    identity_path = output / "posttrain_plan.json"
+    if args.eval_batch_size is None:
+        eval_batch_size = (
+            read_json(identity_path).get("eval_batch_size", 1)
+            if identity_path.is_file()
+            else 128
+        )
+    else:
+        eval_batch_size = args.eval_batch_size
+    if eval_batch_size < 1:
+        raise ValueError("--eval-batch-size must be positive")
     selected = select_runs(plan, args.names, args.seeds, args.split, args.final_test)
     analysis_identity = {
         "sweep_plan_sha256": digest(plan_path),
         "split": args.split,
         "device": args.device,
         "chunk_size": args.chunk_size,
+        "eval_batch_size": eval_batch_size,
         "selected_runs": [
             {"name": run["name"], "seed": run["seed"], "suite": run["suite"]}
             for run in selected
         ],
         "generator_sha256": digest(__file__),
     }
-    identity_path = output / "posttrain_plan.json"
-    if identity_path.is_file():
-        if read_json(identity_path) != analysis_identity:
-            raise ValueError(
-                f"Post-training selection changed; choose a fresh --output: {output}"
-            )
-    else:
+    if not identity_path.is_file():
         if output.exists() and any(output.iterdir()):
             raise FileExistsError(
                 f"Post-training output has no matching frozen plan: {output}"
             )
         output.mkdir(parents=True, exist_ok=True)
-        write_json(identity_path, analysis_identity)
+    reconcile_posttrain_plan(
+        identity_path,
+        analysis_identity,
+        allow_growth=args.split == "val" and args.names is None and args.seeds is None,
+    )
     rows, class_rows, evaluations, locations = [], [], [], {}
     diagnostics = defaultdict(list)
     for index, sweep_run in enumerate(selected, 1):
+        run_directory = (
+            output
+            / "evaluations"
+            / sweep_run["suite"]
+            / sweep_run["name"]
+            / f"seed{sweep_run['seed']}"
+        )
+        if (run_directory / "receipt.json").is_file():
+            action = f"cached {args.split} result"
+        elif (run_directory / "evaluation/evaluation.json").is_file():
+            action = f"resume {args.split} analysis"
+        else:
+            action = f"{args.split} inference"
         print(
             f"[{index}/{len(selected)}] {sweep_run['name']} seed {sweep_run['seed']} "
-            f"{args.split} inference",
+            f"{action}",
             flush=True,
         )
         evaluation_root, evaluation, analysis = evaluate_run(
-            plan, sweep_run, output, args.split, args.device, args.chunk_size
+            plan,
+            sweep_run,
+            output,
+            args.split,
+            args.device,
+            args.chunk_size,
+            eval_batch_size,
         )
         rows.append(result_row(sweep_run, evaluation, analysis, evaluation_root))
         class_rows.extend(per_class_rows(sweep_run, evaluation))
