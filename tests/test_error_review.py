@@ -192,7 +192,7 @@ class ErrorReviewTests(unittest.TestCase):
                 if "label_ambiguity" in case["category_evidence"]:
                     self.assertFalse(case["category_evidence"]["label_ambiguity"]["label_ambiguity_confirmed"])
             with self.assertRaisesRegex(ValueError, "bounded"):
-                review.select_cases(data, per_category=3)
+                review.select_cases(data, per_category=7)
 
     def test_explicit_variant_comparison_is_not_hard_coded_to_five_families(self):
         with tempfile.TemporaryDirectory() as temporary:

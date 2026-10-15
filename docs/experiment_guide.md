@@ -31,6 +31,29 @@ Select checkpoints using validation. Evaluate the selected checkpoints on test d
 
 CPU work includes dataset statistics, metrics from saved predictions, error analysis, contact sheets, timelines, plots, and report writing. Validation already runs inside training, but the post-training pass saves per-sequence probabilities needed for detailed analysis.
 
+## Archive the paper evidence before shutting down the instance
+
+`scripts/archive_paper_bundle.py` creates a Zip64 archive containing all current `runs/` and `artifacts/` content, including trained temporal checkpoints, saved predictions, analysis tables, figures, logs, TensorBoard events, frozen plans and receipts. It also includes the source, configurations, documentation and feature-contract metadata needed to interpret the results. The script discovers files when it is run, so outputs created after today are included automatically. Its manifest lists declared research and post-training outputs that still have not been generated.
+
+First inspect the expected size and missing outputs without writing an archive:
+
+```bash
+.venv/bin/python scripts/archive_paper_bundle.py \
+  --output /path/on/persistent-storage/streaming-broiler-paper.zip \
+  --dry-run
+```
+
+Create the archive only after training/evaluation processes have stopped, then verify every saved SHA256 and the ZIP CRC before deleting the instance:
+
+```bash
+.venv/bin/python scripts/archive_paper_bundle.py \
+  --output /path/on/persistent-storage/streaming-broiler-paper.zip
+.venv/bin/python scripts/archive_paper_bundle.py \
+  --verify /path/on/persistent-storage/streaming-broiler-paper.zip
+```
+
+The full feature cache, raw dataset and external DINO encoder weights are deliberately not dereferenced by default; their internal symlinks are preserved. Add `--include-features` if future inference must work without the current feature-cache mount, `--include-raw-data` if decoded qualitative evidence must be regenerated without the dataset mount, and `--include-encoder-weights` if feature extraction must also be reproducible offline. These flags can make the archive much larger. Model checkpoints and prediction files below `runs/` are always included.
+
 There is no reset ablation in this study. Every model carries its normal causal state from the beginning to the end of each contiguous track and resets only at a true sequence boundary.
 
 ## Interpreting the interval sweep
@@ -89,10 +112,17 @@ Training history contains overall validation metrics, but it does not retain the
 
 ```bash
 .venv/bin/python scripts/analyze_overnight_sweep.py \
-  --root runs/overnight_capacity --split val --device cuda
+  --root runs/overnight_capacity --split val --device cuda \
+  --eval-batch-size 128
 ```
 
 This evaluates every completed sweep checkpoint under its normal causal stream, then writes `runs.csv`, seed-aggregated `summary.csv`, `per_class.csv`, `transitions.csv`, `error_sequences.csv`, `occlusion_events.csv`, `occlusion_subsets.csv`, `long_tail.csv`, confusion matrices, and a quality comparison figure under `runs/overnight_capacity/posttrain_val/`. Existing results are reused only when their checkpoint, feature manifest, split, chunk size, device, analysis code, and frozen sweep plan still match.
+If more sweep runs finish later, repeating the same validation command extends that output
+monotonically. Completed inference is also reused when a prior invocation stopped during analysis.
+`--eval-batch-size` stacks independent, length-sorted tracks while retaining separate causal
+state for every track; it defaults to 128 for new outputs. `--chunk-size` independently controls
+the number of temporal steps per track (default 256). Existing outputs retain their frozen
+batch size when the argument is omitted. To change either dimension, choose a fresh `--output`.
 
 Add a decoded qualitative comparison for the four matched stride-1 models:
 
@@ -126,6 +156,25 @@ Only after model names are frozen, run final test inference with both an explici
   --root runs/overnight_capacity --split test --final-test \
   --names FINALIST_NAME_1 FINALIST_NAME_2 --device cuda
 ```
+
+To test a frozen finalist set incrementally while its seeds finish, use the batch wrapper:
+
+```bash
+scripts/analyze_overnight_test_batch.sh FINALIST_NAME_1 FINALIST_NAME_2
+```
+
+Use `scripts/analyze_overnight_test_batch.sh --all` to request every model in the frozen
+sweep plan without copying the model list into the command.
+
+It skips unfinished requested runs. Repeating the command reuses completed test analyses
+and adds newly finished seeds. The requested set in `posttrain_test_batch/batch_plan.json`
+may grow to include additional models from the already-frozen sweep, but models cannot be
+removed or replaced and evaluation settings cannot change. Every expansion is recorded in
+the batch plan. Verified per-run receipts are reused, so adding model names does not rerun
+models that already have matching test inference and analysis.
+Override `POULTRY_SWEEP_ROOT`, `POULTRY_TEST_OUTPUT`, `POULTRY_DEVICE`, or
+`POULTRY_CHUNK_SIZE` when needed. `POULTRY_EVAL_BATCH_SIZE` controls how many independent
+test tracks are stacked and defaults to 128.
 
 ## Useful static visualizations already available
 

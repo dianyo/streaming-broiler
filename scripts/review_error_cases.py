@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import hashlib
 import time
 from collections import defaultdict
@@ -171,9 +172,14 @@ def window(anchor, length, fps, seconds):
     return start, start + width
 
 
-def select_cases(data, per_category=2, window_seconds=12, rare_threshold=1000):
-    if not 1 <= per_category <= 2 or not 0 < window_seconds <= 60 or rare_threshold < 1:
-        raise ValueError("Review selection must be bounded: 1–2 cases/category, <=60 seconds/window")
+def select_cases(data, per_category=2, window_seconds=12, rare_threshold=1000,
+                 max_cases=None):
+    if not 1 <= per_category <= 6 or not 0 < window_seconds <= 60 or rare_threshold < 1:
+        raise ValueError("Review selection must be bounded: 1–6 cases/category, <=60 seconds/window")
+    if max_cases is not None and not 1 <= max_cases <= len(CATEGORIES) * per_category:
+        raise ValueError(
+            f"--max-cases must be between 1 and {len(CATEGORIES) * per_category}"
+        )
     candidates = defaultdict(list)
     fps = data["manifest"]["sample_fps"]
     oos = out_of_sight_ids(data["schema"])
@@ -275,8 +281,14 @@ def select_cases(data, per_category=2, window_seconds=12, rare_threshold=1000):
         for candidate in chosen:
             key = (candidate["sequence_id"], candidate["start_index"], candidate["stop_index"])
             if key not in by_window:
+                label = int(data["sequences"][candidate["sequence_id"]]["arrays"]["labels"][
+                    candidate["anchor_index"]
+                ])
                 case = {"case_id": f"case_{len(cases) + 1:02d}", **copy.deepcopy(candidate),
-                        "categories": [], "category_evidence": {}, "manual_review_status": "pending"}
+                        "target": label,
+                        "target_name": names[label] if label != IGNORE else "MASKED",
+                        "categories": [], "category_evidence": {},
+                        "manual_review_status": "pending"}
                 cases.append(case)
                 by_window[key] = case
             case = by_window[key]
@@ -288,6 +300,43 @@ def select_cases(data, per_category=2, window_seconds=12, rare_threshold=1000):
             "manual_causal_verification_needed": category in MANUAL,
             "eligible_sequences": len({c["sequence_id"] for c in ranked}), "case_ids": ids,
             "reason_if_empty": None if ids else "No labelled qualifying error window under the fixed criteria; no example fabricated."}
+    if max_cases is not None and len(cases) > max_cases:
+        # Greedily retain category coverage first, then target-class diversity and
+        # error strength.  All tie breaking remains deterministic.
+        remaining = list(cases)
+        chosen = []
+        covered_categories = set()
+        covered_targets = set()
+        while remaining and len(chosen) < max_cases:
+            remaining.sort(
+                key=lambda case: (
+                    -len(set(case["categories"]) - covered_categories),
+                    -(case["target_name"] not in covered_targets),
+                    -len(case["categories"]),
+                    -case["window_error_fraction"],
+                    -case["window_errors"],
+                    case["case_id"],
+                )
+            )
+            case = remaining.pop(0)
+            chosen.append(case)
+            covered_categories.update(case["categories"])
+            covered_targets.add(case["target_name"])
+        id_map = {
+            case["case_id"]: f"case_{index:02d}"
+            for index, case in enumerate(chosen, 1)
+        }
+        for category in categories.values():
+            previous = category["case_ids"]
+            category["case_ids"] = [id_map[case_id] for case_id in previous if case_id in id_map]
+            if previous and not category["case_ids"]:
+                category["status"] = "not_selected_due_to_case_limit"
+                category["reason_if_empty"] = (
+                    f"Eligible cases existed but were omitted by the {max_cases}-case diversity cap."
+                )
+        for case in chosen:
+            case["case_id"] = id_map[case["case_id"]]
+        cases = chosen
     return cases, categories
 
 
@@ -333,6 +382,10 @@ def make_contact_sheets(sequence, indices, frames, schema, frame_base, directory
     crops = Image.new("RGB", (tile_w * columns, height), "#edf1f4")
     context = Image.new("RGB", crops.size, "#edf1f4")
     descriptors = []
+    frame_directory = directory / "frames"
+    crop_directory = directory / "crops"
+    frame_directory.mkdir()
+    crop_directory.mkdir()
     arrays = sequence["arrays"]
     for panel, index in enumerate(indices):
         native = int(arrays["frame_indices"][index]) - frame_base
@@ -350,7 +403,11 @@ def make_contact_sheets(sequence, indices, frames, schema, frame_base, directory
             except (ValueError, OverflowError):
                 pass
         raw = Image.fromarray(frame)
-        raw_draw = ImageDraw.Draw(raw)
+        frame_name = f"frame_{panel + 1:02d}_sample_{index:06d}.png"
+        raw_path = frame_directory / frame_name
+        raw.save(raw_path)
+        annotated = raw.copy()
+        raw_draw = ImageDraw.Draw(annotated)
         h, w = frame.shape[:2]
         bounds = [max(0, min(w - 1, float(bbox[0]) * w)),
                   max(0, min(h - 1, float(bbox[1]) * h)),
@@ -358,9 +415,17 @@ def make_contact_sheets(sequence, indices, frames, schema, frame_base, directory
                   max(0, min(h - 1, float(bbox[3]) * h))]
         if finite_bbox and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
             raw_draw.rectangle(bounds, outline="#ff2438", width=max(2, w // 350))
-        raw.thumbnail((tile_w - 12, 260))
-        context.paste(raw, (x + (tile_w - raw.width) // 2, y + 6))
+        annotated_name = f"frame_{panel + 1:02d}_sample_{index:06d}_bbox.png"
+        annotated_path = frame_directory / annotated_name
+        annotated.save(annotated_path)
+        annotated.thumbnail((tile_w - 12, 260))
+        context.paste(annotated, (x + (tile_w - annotated.width) // 2, y + 6))
         crop = Image.fromarray(preview) if preview is not None else Image.new("RGB", (224, 224), "#cccccc")
+        crop_path = None
+        if preview is not None:
+            crop_name = f"crop_{panel + 1:02d}_sample_{index:06d}.png"
+            crop_path = crop_directory / crop_name
+            crop.save(crop_path)
         crop.thumbnail((tile_w - 12, 260))
         crops.paste(crop, (x + (tile_w - crop.width) // 2, y + 6))
         text = [f"sample {index}; annotation frame {int(arrays['frame_indices'][index])}; native {native}",
@@ -377,10 +442,119 @@ def make_contact_sheets(sequence, indices, frames, schema, frame_base, directory
             "bbox": [float(v) if np.isfinite(v) else None for v in bbox],
             "bbox_finite": finite_bbox, "decoded_rgb_sha256": hashlib.sha256(frame.tobytes()).hexdigest(),
             "raw_margin_crop_sha256": hashlib.sha256(preview.tobytes()).hexdigest() if preview is not None else None,
-            "encoder_input_was_zero": not valid})
+            "encoder_input_was_zero": not valid,
+            "raw_frame": str(raw_path.relative_to(directory)),
+            "annotated_frame": str(annotated_path.relative_to(directory)),
+            "crop_preview": str(crop_path.relative_to(directory)) if crop_path is not None else None})
     crops.save(directory / "crop_contact_sheet.png")
     context.save(directory / "full_frame_context.png")
     return descriptors
+
+
+def write_sampled_frames(directory, descriptors):
+    fields = (
+        "sample_index", "annotation_frame_index", "native_frame_index", "timestamp",
+        "crop_valid", "target", "target_name", "bbox_x1", "bbox_y1", "bbox_x2",
+        "bbox_y2", "bbox_finite", "encoder_input_was_zero", "raw_frame",
+        "annotated_frame", "crop_preview", "decoded_rgb_sha256",
+        "raw_margin_crop_sha256",
+    )
+    with (directory / "sampled_frames.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, lineterminator="\n")
+        writer.writeheader()
+        for descriptor in descriptors:
+            bbox = descriptor["bbox"]
+            row = {key: descriptor.get(key, "") for key in fields}
+            row.update({
+                "bbox_x1": bbox[0], "bbox_y1": bbox[1],
+                "bbox_x2": bbox[2], "bbox_y2": bbox[3],
+            })
+            writer.writerow(row)
+
+
+def write_timeline_table(sequence, start, stop, schema, model_order, output):
+    arrays = sequence["arrays"]
+    fields = [
+        "window_offset", "sample_index", "annotation_frame_index", "timestamp",
+        "crop_valid", "target_id", "target_name", "bbox_x1", "bbox_y1",
+        "bbox_x2", "bbox_y2",
+    ]
+    for name in model_order:
+        fields.extend((
+            f"{name}_prediction_id", f"{name}_prediction_name",
+            f"{name}_correct", f"{name}_confidence", f"{name}_target_probability",
+        ))
+    with output.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, lineterminator="\n")
+        writer.writeheader()
+        for offset, index in enumerate(range(start, stop)):
+            target = int(arrays["labels"][index])
+            bbox = arrays["bboxes"][index]
+            row = {
+                "window_offset": offset,
+                "sample_index": index,
+                "annotation_frame_index": int(arrays["frame_indices"][index]),
+                "timestamp": float(arrays["timestamps"][index]),
+                "crop_valid": bool(arrays["crop_valid"][index]),
+                "target_id": target,
+                "target_name": schema["actions"][target] if target != IGNORE else "MASKED",
+                "bbox_x1": float(bbox[0]) if np.isfinite(bbox[0]) else "",
+                "bbox_y1": float(bbox[1]) if np.isfinite(bbox[1]) else "",
+                "bbox_x2": float(bbox[2]) if np.isfinite(bbox[2]) else "",
+                "bbox_y2": float(bbox[3]) if np.isfinite(bbox[3]) else "",
+            }
+            for model_index, name in enumerate(model_order):
+                prediction = int(sequence["predicted"][model_index, index])
+                probability = sequence["probabilities"][model_index, index]
+                row.update({
+                    f"{name}_prediction_id": prediction,
+                    f"{name}_prediction_name": schema["actions"][prediction],
+                    f"{name}_correct": "" if target == IGNORE else prediction == target,
+                    f"{name}_confidence": float(probability[prediction]),
+                    f"{name}_target_probability": "" if target == IGNORE else float(probability[target]),
+                })
+            writer.writerow(row)
+
+
+def write_label_palette(output, schema):
+    import matplotlib
+    matplotlib.use("Agg")
+    from matplotlib.colors import to_hex
+    import matplotlib.pyplot as plt
+    cmap = plt.get_cmap("turbo", len(schema["actions"]))
+    with (output / "label_palette.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(
+            stream, fieldnames=("label_id", "label_name", "hex_color", "masked_hatch"),
+            lineterminator="\n",
+        )
+        writer.writeheader()
+        for label, name in enumerate(schema["actions"]):
+            writer.writerow({
+                "label_id": label, "label_name": name,
+                "hex_color": to_hex(cmap(label)), "masked_hatch": "",
+            })
+        writer.writerow({
+            "label_id": IGNORE, "label_name": "MASKED", "hex_color": "#bcbfc5",
+            "masked_hatch": "//",
+        })
+
+
+def write_ingredient_readme(output):
+    (output / "README.md").write_text(
+        "# Qualitative error-review ingredients\n\n"
+        "Each `cases/case_XX` directory is independently reconstructable.\n\n"
+        "- `evidence_sheet.png`: combined review image (kept for convenient browsing).\n"
+        "- `full_frame_context.png`, `crop_contact_sheet.png`, `aligned_timeline.png`: "
+        "separate figure panels.\n"
+        "- `frames/*.png`: lossless decoded screenshots, both clean and bounding-box annotated.\n"
+        "- `crops/*.png`: individual margin crops when a finite crop could be rendered.\n"
+        "- `sampled_frames.csv`: screenshot indices, timestamps, boxes, labels, validity, and paths.\n"
+        "- `timeline.csv`: one row per timestep with ground truth and every model prediction.\n"
+        "- `aligned_predictions.npz`: lossless arrays including all class probabilities.\n"
+        "- `case.json`: complete case-level selection and file metadata.\n\n"
+        "`label_palette.csv` records the exact colors used by the generated timeline. "
+        "All cases are deterministic posthoc candidates and remain pending manual interpretation.\n"
+    )
 
 
 def timeline(sequence, start, stop, schema, output, title, model_order=FAMILIES):
@@ -415,14 +589,60 @@ def timeline(sequence, start, stop, schema, output, title, model_order=FAMILIES)
     plt.close(fig)
 
 
+def write_case_catalog(output, cases):
+    fields = (
+        "case_id", "target_name", "categories", "sequence_id", "anchor_index",
+        "start_index", "stop_index", "window_error_fraction", "window_errors",
+        "anchor_models_in_error", "evidence_sheet", "aligned_timeline", "ingredients",
+    )
+    rows = []
+    for case in cases:
+        rows.append({
+            "case_id": case["case_id"],
+            "target_name": case["target_name"],
+            "categories": "|".join(case["categories"]),
+            "sequence_id": case["sequence_id"],
+            "anchor_index": case["anchor_index"],
+            "start_index": case["start_index"],
+            "stop_index": case["stop_index"],
+            "window_error_fraction": case["window_error_fraction"],
+            "window_errors": case["window_errors"],
+            "anchor_models_in_error": case["anchor_models_in_error"],
+            "evidence_sheet": case["images"]["evidence_sheet"],
+            "aligned_timeline": case["images"]["aligned_timeline"],
+            "ingredients": case["case_metadata"],
+        })
+    with (output / "case_catalog.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    lines = [
+        "# Qualitative error-review candidates",
+        "",
+        "These deterministic posthoc cases are candidates for manual inspection, not an independent performance estimate.",
+        "",
+        "| Case | Target | Categories | Sequence | Evidence | Ingredients |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in rows:
+        lines.append(
+            f"| {row['case_id']} | {row['target_name']} | {row['categories']} | "
+            f"`{row['sequence_id']}` | [sheet]({row['evidence_sheet']}) | "
+            f"[case JSON]({row['ingredients']}) |"
+        )
+    (output / "case_catalog.md").write_text("\n".join(lines) + "\n")
+
+
 def review(root, features, raw_root, output, per_category=2, window_seconds=12,
-           comparisons=None, split="test"):
+           comparisons=None, split="test", max_cases=None):
     from PIL import Image, ImageDraw
     output = Path(output).resolve()
     if output.exists() and any(output.iterdir()):
         raise FileExistsError("Use a fresh review output to preserve existing inspection artifacts")
     data = collect(root, features, comparisons=comparisons, split=split)
-    cases, categories = select_cases(data, per_category, window_seconds)
+    cases, categories = select_cases(
+        data, per_category, window_seconds, max_cases=max_cases
+    )
     raw_root = Path(raw_root).resolve()
     by_video = defaultdict(set)
     selected = {}
@@ -458,9 +678,14 @@ def review(root, features, raw_root, output, per_category=2, window_seconds=12,
         case["prediction_sources_sha256"] = sequence["prediction_sources_sha256"]
         case["frames"] = make_contact_sheets(sequence, selected[case["case_id"]],
             decoded[case["video_file"]], data["schema"], frame_base, directory)
+        write_sampled_frames(directory, case["frames"])
         timeline(sequence, start, stop, data["schema"], directory / "aligned_timeline.png",
                  f"{case['case_id']} / {case['sequence_id']} / {', '.join(case['categories'])}",
                  data["model_order"])
+        write_timeline_table(
+            sequence, start, stop, data["schema"], data["model_order"],
+            directory / "timeline.csv",
+        )
         arrays = sequence["arrays"]
         np.savez_compressed(directory / "aligned_predictions.npz", labels=arrays["labels"][start:stop],
             predicted=sequence["predicted"][:, start:stop], probabilities=sequence["probabilities"][:, start:stop],
@@ -482,12 +707,21 @@ def review(root, features, raw_root, output, per_category=2, window_seconds=12,
         case["images"] = {name: str((directory / (name + ".png")).relative_to(output)) for name in
                           ("crop_contact_sheet", "full_frame_context", "aligned_timeline", "evidence_sheet")}
         case["aligned_predictions"] = str((directory / "aligned_predictions.npz").relative_to(output))
+        case["tables"] = {
+            "sampled_frames": str((directory / "sampled_frames.csv").relative_to(output)),
+            "timeline": str((directory / "timeline.csv").relative_to(output)),
+        }
+        case["case_metadata"] = str((directory / "case.json").relative_to(output))
         case["manual_verification_needed"] = [cat for cat in case["categories"] if cat in MANUAL]
+        write_json(directory / "case.json", case)
+    write_label_palette(output, data["schema"])
+    write_ingredient_readme(output)
+    write_case_catalog(output, cases)
     source_files = {**data["source_files_sha256"], **video_hashes,
         str(data["features"] / "manifest.json"): digest(data["features"] / "manifest.json"),
         str(data["features"] / "label_schema.json"): digest(data["features"] / "label_schema.json")}
     result = {
-        "format_version": 1, "created_at_unix": time.time(), "scope": "posthoc qualitative error analysis only",
+        "format_version": 2, "created_at_unix": time.time(), "scope": "posthoc qualitative error analysis only",
         "does_not_select_models_or_tune_protocol": True, "feature_contract_hash": data["feature_contract_hash"],
         "split_hash": data["split_hash"], "research_contract_hash": data["research_contract_hash"],
         "dataset_version": data["manifest"]["dataset_version"], "fixture_warning": "Synthetic test fixture, not research evidence" if data["fixture"] else None,
@@ -495,7 +729,13 @@ def review(root, features, raw_root, output, per_category=2, window_seconds=12,
         "family_order": list(data["model_order"]), "model_order": list(data["model_order"]),
         "split": split,
         "selection": {"deterministic": True, "cases_per_category": per_category,
+            "max_cases": max_cases,
+            "case_cap_priority": "category coverage, target-class diversity, error strength, lexical case ID",
             "window_seconds": window_seconds, "max_contact_frames_per_case": 6,
+            "reconstructable_ingredients": (
+                "individual lossless frames and crops, per-frame CSV, per-timestep CSV, "
+                "aligned NPZ probabilities, label palette, panel images, and combined evidence sheet"
+            ),
             "short_behavior_seconds": 2, "long_behavior_seconds": 30, "rare_threshold_train_frames": 1000,
             "rare_counts_source": "All supervised TRAIN labels; test counts never define rarity",
             "train_class_counts": {name: int(n) for name, n in zip(data["schema"]["actions"], data["train_counts"])},
@@ -521,7 +761,9 @@ def main():
     parser.add_argument("--features", required=True)
     parser.add_argument("--raw-root", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--cases-per-category", type=int, default=2, choices=(1, 2))
+    parser.add_argument("--cases-per-category", type=int, default=2, choices=range(1, 7))
+    parser.add_argument("--max-cases", type=int,
+                        help="Cap retained cases while prioritizing category and target-class diversity")
     parser.add_argument("--window-seconds", type=float, default=12)
     args = parser.parse_args()
     comparisons = None
@@ -533,7 +775,8 @@ def main():
     elif not args.root:
         parser.error("--root is required unless --comparison is supplied")
     result = review(args.root, args.features, args.raw_root, args.output,
-                    args.cases_per_category, args.window_seconds, comparisons, split)
+                    args.cases_per_category, args.window_seconds, comparisons, split,
+                    args.max_cases)
     print({"cases": len(result["cases"]), "categories": {k: v["status"] for k, v in result["categories"].items()},
            "manifest": str(Path(args.output).resolve() / "review_manifest.json"), "manual_review": "pending"})
 
