@@ -86,6 +86,85 @@ def _predict_chunks(model, arrays, chunk_size):
     return {key: np.concatenate(values) for key, values in output.items()}
 
 
+@torch.inference_mode()
+def _predict_batched_chunks(model, members, chunk_size):
+    """Batch independent tracks; trailing padding never contributes predictions."""
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError("Evaluation chunk_size must be a positive integer")
+    if not members:
+        raise ValueError("Sequence batch must be nonempty")
+    for arrays in members:
+        _validate_sequence(arrays)
+    features = [np.asarray(arrays["features"]) for arrays in members]
+    lengths = [len(values) for values in features]
+    feature_dim = features[0].shape[1]
+    if any(values.shape[1] != feature_dim for values in features):
+        raise ValueError("Batched sequences must have the same feature dimension")
+    device = next(model.parameters()).device
+    state = None
+    output = [{} for _ in members]
+    for start in range(0, max(lengths), chunk_size):
+        width = min(chunk_size, max(lengths) - start)
+        values = np.zeros((len(members), width, feature_dim), dtype=np.float32)
+        active = []
+        for index, sequence in enumerate(features):
+            count = max(0, min(width, len(sequence) - start))
+            active.append(count)
+            if count:
+                values[index, :count] = sequence[start : start + count]
+        x = torch.as_tensor(values, dtype=torch.float32, device=device)
+        result, state = model(x, state, return_state=True)
+        for key, logits in result.items():
+            probabilities = logits.float().softmax(-1).cpu().numpy()
+            for index, count in enumerate(active):
+                if count:
+                    output[index].setdefault(key, []).append(probabilities[index, :count])
+    return [
+        {key: np.concatenate(parts) for key, parts in sequence.items()}
+        for sequence in output
+    ]
+
+
+@torch.inference_mode()
+@encoder_precision(False)
+def check_sequence_batch_equivalence(model, members, chunk_size, atol=2e-4, rtol=2e-4):
+    """Verify padded independent-track batching against one-track causal chunks."""
+    if not members:
+        raise ValueError("Sequence batch must be nonempty")
+    step_parity = check_chunked_equivalence(
+        model, np.asarray(members[0]["features"]), chunk_size, atol, rtol
+    )
+    actual = _predict_batched_chunks(model, members, chunk_size)
+    expected = [_predict_chunks(model, arrays, chunk_size) for arrays in members]
+    errors = {}
+    for index, (batched, separate) in enumerate(zip(actual, expected, strict=True)):
+        for key in separate:
+            torch.testing.assert_close(
+                torch.as_tensor(batched[key]),
+                torch.as_tensor(separate[key]),
+                atol=atol,
+                rtol=rtol,
+            )
+            if not np.array_equal(batched[key].argmax(-1), separate[key].argmax(-1)):
+                raise AssertionError(f"Sequence batching changes {key} decisions for member {index}")
+            errors[key] = max(
+                errors.get(key, 0.0),
+                float(np.max(np.abs(batched[key] - separate[key]))),
+            )
+    return {
+        "passed": True,
+        "members": len(members),
+        "lengths": [len(arrays["features"]) for arrays in members],
+        "max_probability_error": errors,
+        "atol": atol,
+        "rtol": rtol,
+        "decision_agreement": 1.0,
+        "single_sequence_step_parity": step_parity,
+        "tracks_are_independent": True,
+        "padding": "trailing only; padded outputs discarded",
+    }
+
+
 def _validate_sequence(arrays, timestamp_resets=()):
     features = np.asarray(arrays["features"])
     timestamps = np.asarray(arrays["timestamps"])
@@ -361,11 +440,15 @@ def evaluate_model(
     exclude_segments=(),
     oracle_occlusion_reset_seconds=None,
     chunk_size=None,
+    sequence_batch_size=1,
 ):
     root = Path(root)
     if chunk_size is not None and (isinstance(chunk_size, bool)
                                   or not isinstance(chunk_size, int) or chunk_size < 1):
         raise ValueError("Evaluation chunk_size must be a positive integer")
+    if (isinstance(sequence_batch_size, bool) or not isinstance(sequence_batch_size, int)
+            or sequence_batch_size < 1):
+        raise ValueError("Evaluation sequence_batch_size must be a positive integer")
     manifest = load_manifest(root)
     schema = read_json(root / "label_schema.json")
     contract_hash = verify_feature_contract(root, manifest)
@@ -391,67 +474,113 @@ def evaluate_model(
     posture_metrics = (
         TASMetrics(len(schema["postures"])) if model.posture_head is not None else None
     )
-    prediction_rows = []
+    prediction_rows = {}
     started = time.perf_counter()
     mode = (protocol or {}).get("mode", "stream")
+    if sequence_batch_size > 1 and (
+        chunk_size is None or mode != "stream" or oracle_occlusion_reset_seconds is not None
+    ):
+        raise ValueError(
+            "Sequence batching requires chunked normal-stream evaluation without oracle resets"
+        )
     chunked = (chunk_size is not None and
                not (mode == "replay_window" and oracle_occlusion_reset_seconds is not None))
     parity = None
     total_frames = 0
-    with tqdm(selected, desc=f"{model.family} Eval ({split})", unit="seq",
+    padding_frames, max_active_batch = 0, 1
+    if sequence_batch_size > 1:
+        ordered = sorted(selected, key=lambda row: (row["num_frames"], row["sequence_id"]))
+        batches = [
+            ordered[start : start + sequence_batch_size]
+            for start in range(0, len(ordered), sequence_batch_size)
+        ]
+    else:
+        batches = [[row] for row in selected]
+    with tqdm(total=len(selected), desc=f"{model.family} Eval ({split})", unit="seq",
               file=sys.stderr, ascii=True, ncols=110, mininterval=2) as eval_progress:
-        for row in eval_progress:
-            arrays = load_sequence(root, row, features=True)
+        for rows in batches:
+            members = [load_sequence(root, row, features=True) for row in rows]
+            max_active_batch = max(max_active_batch, len(rows))
+            padding_frames += len(rows) * max(len(arrays["features"]) for arrays in members) - sum(
+                len(arrays["features"]) for arrays in members
+            )
             if chunked and parity is None:
                 # Initialize protocol overrides (including full-history attention) before checking.
                 engine = StreamingPredictor(model, manifest["sample_fps"], protocol)
-                if mode == "replay_window":
-                    parity = check_replay_equivalence(model, arrays, chunk_size, engine.window)
+                boundary = max(chunk_size + 1, model.config.get("max_context") or 0,
+                               model.description().get("receptive_field_steps") or 0)
+                if sequence_batch_size > 1:
+                    samples = [
+                        {
+                            "features": arrays["features"][: boundary + 1],
+                            "timestamps": arrays["timestamps"][: boundary + 1],
+                        }
+                        for arrays in members[:3]
+                    ]
+                    parity = check_sequence_batch_equivalence(model, samples, chunk_size)
+                elif mode == "replay_window":
+                    parity = check_replay_equivalence(model, members[0], chunk_size, engine.window)
                 elif mode == "stream" and oracle_occlusion_reset_seconds is None:
-                    boundary = max(chunk_size + 1, model.config.get("max_context") or 0,
-                                   model.description().get("receptive_field_steps") or 0)
-                    parity = check_chunked_equivalence(model, arrays["features"][:boundary + 1], chunk_size)
+                    parity = check_chunked_equivalence(
+                        model, members[0]["features"][: boundary + 1], chunk_size
+                    )
                 else:
-                    parity = check_segmented_equivalence(model, arrays, manifest["sample_fps"],
-                                                         protocol, row["sequence_id"], chunk_size,
-                                                         oracle_occlusion_reset_seconds, out_of_sight_ids(schema))
-            total_frames += len(arrays["timestamps"])
-            probabilities = predict_sequence(
-                model,
-                arrays,
-                manifest["sample_fps"],
-                protocol,
-                row["sequence_id"],
-                oracle_occlusion_reset_seconds,
-                out_of_sight_ids(schema),
-                chunk_size=chunk_size,
-                validate_chunked=False,
-            )
-            predicted = probabilities["actions"].argmax(-1)
-            metrics.update(predicted, arrays["labels"], row["sequence_id"])
-            if posture_metrics is not None:
-                posture_metrics.update(
-                    probabilities["postures"].argmax(-1), arrays["posture_labels"], row["sequence_id"]
-                )
-            if output is not None:
-                relative = f"predictions/{row['sequence_id']}.npz"
-                np.savez_compressed(
-                    output / relative,
-                    probabilities=probabilities["actions"],
-                    predicted=predicted,
-                    labels=arrays["labels"],
-                    frame_indices=arrays["frame_indices"],
-                    timestamps=arrays["timestamps"],
-                    crop_valid=arrays["crop_valid"],
-                    posture_labels=arrays["posture_labels"],
-                    **(
-                        {"posture_probabilities": probabilities["postures"]}
-                        if "postures" in probabilities
-                        else {}
-                    ),
-                )
-                prediction_rows.append({**row, "prediction_file": relative})
-            eval_progress.set_postfix(frames=total_frames, refresh=False)
+                    parity = check_segmented_equivalence(
+                        model, members[0], manifest["sample_fps"], protocol,
+                        rows[0]["sequence_id"], chunk_size,
+                        oracle_occlusion_reset_seconds, out_of_sight_ids(schema)
+                    )
+            if sequence_batch_size > 1:
+                probabilities_batch = _predict_batched_chunks(model, members, chunk_size)
+            else:
+                probabilities_batch = [
+                    predict_sequence(
+                        model,
+                        members[0],
+                        manifest["sample_fps"],
+                        protocol,
+                        rows[0]["sequence_id"],
+                        oracle_occlusion_reset_seconds,
+                        out_of_sight_ids(schema),
+                        chunk_size=chunk_size,
+                        validate_chunked=False,
+                    )
+                ]
+            for row, arrays, probabilities in zip(
+                rows, members, probabilities_batch, strict=True
+            ):
+                total_frames += len(arrays["timestamps"])
+                predicted = probabilities["actions"].argmax(-1)
+                metrics.update(predicted, arrays["labels"], row["sequence_id"])
+                if posture_metrics is not None:
+                    posture_metrics.update(
+                        probabilities["postures"].argmax(-1),
+                        arrays["posture_labels"],
+                        row["sequence_id"],
+                    )
+                if output is not None:
+                    relative = f"predictions/{row['sequence_id']}.npz"
+                    np.savez_compressed(
+                        output / relative,
+                        probabilities=probabilities["actions"],
+                        predicted=predicted,
+                        labels=arrays["labels"],
+                        frame_indices=arrays["frame_indices"],
+                        timestamps=arrays["timestamps"],
+                        crop_valid=arrays["crop_valid"],
+                        posture_labels=arrays["posture_labels"],
+                        **(
+                            {"posture_probabilities": probabilities["postures"]}
+                            if "postures" in probabilities
+                            else {}
+                        ),
+                    )
+                    prediction_rows[row["sequence_id"]] = {
+                        **row,
+                        "prediction_file": relative,
+                    }
+            eval_progress.update(len(rows))
+            eval_progress.set_postfix(frames=total_frames, batch=len(rows), refresh=False)
     always_reset = ((chunked and mode == "periodic_reset" and engine.window == 1)
                     or (mode == "random_reset" and (protocol or {}).get("probability", 0.01) == 1))
     native_used = chunked and ((mode == "replay_window" and engine.window > 1)
@@ -462,11 +591,16 @@ def evaluate_model(
         "split": split,
         "dataset_version": manifest["dataset_version"],
         "protocol": protocol or {"mode": "stream"},
-        "accuracy_execution": {"path": ("independent_replay_window_batches" if mode == "replay_window"
+        "accuracy_execution": {"path": ("batched_causal_stateful_chunks"
+                                         if sequence_batch_size > 1 else
+                                         "independent_replay_window_batches" if mode == "replay_window"
                                          else "causal_stateful_chunks" if mode == "stream" and
                                          oracle_occlusion_reset_seconds is None else
                                          "independent_reset_span_batches") if chunked else "per_frame_step",
                                "chunk_size": chunk_size if chunked else None,
+                               "sequence_batch_size": sequence_batch_size,
+                               "max_active_batch_sequences": max_active_batch,
+                               "trailing_padding_frames": padding_frames,
                                "step_parity": parity, "frames": total_frames,
                                "wall_seconds": time.perf_counter() - started,
                                "cudnn_tf32": False,
@@ -493,7 +627,8 @@ def evaluate_model(
         "model": model.description(),
         "oracle_occlusion_reset_seconds": oracle_occlusion_reset_seconds,
         "provenance": provenance(),
-        "sequences": prediction_rows,
+        "sequences": [prediction_rows[row["sequence_id"]] for row in selected]
+        if output is not None else [],
         "training_frame_counts": checkpoint.get("training_frame_counts") if checkpoint else None,
     }
     if checkpoint:

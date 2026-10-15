@@ -1,17 +1,110 @@
 import tempfile
 import unittest
+import copy
+from pathlib import Path
 
 import numpy as np
 import torch
 
-from poultry.common import load_config
+from poultry.common import digest, load_config
+from poultry.data.store import (feature_content_hash, load_manifest, load_sequence,
+                                preparation_hash, save_manifest)
 from poultry.data.synthetic import synthetic_cache
-from poultry.evaluation.inference import (check_chunked_equivalence, check_replay_equivalence,
-                                          check_segmented_equivalence, evaluate_model, predict_sequence)
+from poultry.evaluation.inference import (check_chunked_equivalence,
+                                          check_replay_equivalence,
+                                          check_segmented_equivalence,
+                                          check_sequence_batch_equivalence,
+                                          evaluate_model, predict_sequence)
 from poultry.models.temporal import build_model
 
 
 class ChunkedInferenceTests(unittest.TestCase):
+    def test_evaluator_batches_complete_tracks_and_preserves_metrics(self):
+        torch.set_num_threads(1)
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = synthetic_cache(Path(temporary) / "features")
+            manifest = load_manifest(cache)
+            source = next(row for row in manifest["sequences"] if row["split"] == "val")
+            arrays = load_sequence(cache, source, features=True)
+            for index, length in enumerate((13, 27)):
+                row = copy.deepcopy(source)
+                row["sequence_id"] += f"_batch{index}"
+                row["sequence_file"] = f"sequences/{row['sequence_id']}.npz"
+                row["feature_file"] = f"features/{row['sequence_id']}.npy"
+                annotations = {
+                    name: value[:length]
+                    for name, value in arrays.items()
+                    if name != "features"
+                }
+                np.savez_compressed(cache / row["sequence_file"], **annotations)
+                np.save(cache / row["feature_file"], arrays["features"][:length])
+                row.update(
+                    num_frames=length,
+                    native_end_frame=int(annotations["frame_indices"][-1]),
+                    sequence_sha256=digest(cache / row["sequence_file"]),
+                    feature_sha256=digest(cache / row["feature_file"]),
+                )
+                manifest["sequences"].append(row)
+            manifest["feature_contract"].update(
+                preparation_hash=preparation_hash(manifest),
+                feature_content_hash=feature_content_hash(manifest),
+            )
+            save_manifest(cache, manifest)
+            model = build_model(
+                {"family": "mamba2", "hidden_dim": 16, "layers": 2,
+                 "head_dim": 8, "state_dim": 4, "backend": "reference"},
+                8,
+                3,
+                2,
+            ).eval()
+            separate = evaluate_model(model, cache, "val", chunk_size=8)
+            batched = evaluate_model(
+                model, cache, "val", chunk_size=8, sequence_batch_size=3
+            )
+            for key in ("metrics", "posture_metrics"):
+                self.assertEqual(separate[key]["confusion"], batched[key]["confusion"])
+                self.assertEqual(separate[key]["per_sequence"], batched[key]["per_sequence"])
+                for metric in (
+                    "accuracy", "macro_f1", "macro_f1_present", "edit",
+                    "segment_f1_10", "segment_f1_25", "segment_f1_50",
+                ):
+                    self.assertAlmostEqual(separate[key][metric], batched[key][metric], places=10)
+            execution = batched["accuracy_execution"]
+            self.assertEqual(execution["path"], "batched_causal_stateful_chunks")
+            self.assertEqual(execution["sequence_batch_size"], 3)
+            self.assertEqual(execution["max_active_batch_sequences"], 3)
+            self.assertGreater(execution["trailing_padding_frames"], 0)
+            self.assertTrue(execution["step_parity"]["passed"])
+
+    def test_independent_variable_length_sequences_batch_across_all_families(self):
+        torch.set_num_threads(1)
+        rng = np.random.default_rng(11)
+        members = [
+            {
+                "features": rng.normal(size=(length, 8)).astype("float32"),
+                "timestamps": np.arange(length) / 5,
+            }
+            for length in (5, 17, 33)
+        ]
+        for family in ("frame", "tcn", "transformer", "mamba2", "gated_delta"):
+            with self.subTest(family=family):
+                config = {
+                    "family": family,
+                    "hidden_dim": 16,
+                    "layers": 2,
+                    "heads": 2,
+                    "head_dim": 8,
+                    "state_dim": 4,
+                    "conv_size": 3,
+                    "max_context": 11,
+                    "dropout": 0,
+                    "backend": "reference",
+                }
+                model = build_model(config, 8, 4, 2).eval()
+                checked = check_sequence_batch_equivalence(model, members, chunk_size=8)
+                self.assertTrue(checked["passed"])
+                self.assertEqual(checked["lengths"], [5, 17, 33])
+
     def test_actual_default_widths_context_boundaries_and_both_heads(self):
         torch.set_num_threads(1)
         for family in ("frame", "tcn", "transformer", "mamba2", "gated_delta"):
